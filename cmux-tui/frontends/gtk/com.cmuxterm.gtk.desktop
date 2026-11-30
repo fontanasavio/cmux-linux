@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=cmux
+GenericName=Terminal
+Comment=The terminal built for coding agents
+Exec=@BIN@
+Icon=com.cmuxterm.gtk
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=terminal;shell;prompt;command;agent;claude;codex;
+StartupNotify=true
+StartupWMClass=com.cmuxterm.gtk
+X-TerminalArgExec=-e
+X-TerminalArgTitle=--title
+X-TerminalArgDir=--working-directory
+X-TerminalArgHold=--hold

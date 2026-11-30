@@ -1,0 +1,71 @@
+/* macOS system blue, which cmux uses for the active card, unread badges and attention rings (not the desktop's accent). */
+:root { --accent-bg-color: #0a84ff; --accent-color: #4aa3ff; --accent-fg-color: #ffffff; }
+
+/* Sidebar: workspace cards; the active card is filled with the accent color, as on macOS. */
+.cmux-sidebar { background: transparent; }
+.cmux-sidebar row.workspace { border-radius: 8px; margin: 2px 6px; padding: 7px 9px; }
+.cmux-sidebar row.workspace:selected { background: var(--accent-bg-color); color: var(--accent-fg-color); }
+.cmux-sidebar row.workspace:selected .dim-label,
+.cmux-sidebar row.workspace:selected .meta { color: alpha(var(--accent-fg-color), 0.85); opacity: 1; }
+.cmux-sidebar row.workspace:selected .meta link { color: var(--accent-fg-color); }
+.cmux-sidebar row.workspace.drop-target { box-shadow: inset 0 0 0 2px var(--accent-color); }
+.workspace-title { font-weight: 700; }
+.meta { font-size: 0.82em; }
+.agent-state.blocked { color: @warning_color; font-weight: 600; }
+.agent-state.done { color: @success_color; }
+row.workspace:selected .agent-state { color: var(--accent-fg-color); }
+
+.unread-badge { background: var(--accent-bg-color); color: var(--accent-fg-color); border-radius: 999px; min-width: 17px; min-height: 17px;
+                font-size: 0.72em; font-weight: 700; padding: 0 5px; }
+row.workspace:selected .unread-badge { background: var(--accent-fg-color); color: var(--accent-bg-color); }
+.unread-dot { color: var(--accent-color); font-size: 0.7em; }
+.bell-badge { background: var(--accent-bg-color); color: var(--accent-fg-color); border-radius: 999px; min-width: 14px; min-height: 14px;
+              font-size: 0.62em; font-weight: 700; padding: 0 3px; margin: 2px; }
+
+/* Panes: a thin tab bar like the Mac app's, a blue ring when a tab needs attention. */
+.cmux-pane { border: 2px solid transparent; border-radius: 4px; }
+.cmux-pane.attention { border-color: var(--accent-color); }
+.cmux-pane.flash { border-color: @warning_color; }
+.cmux-pane.inactive .pane-content { opacity: 0.86; }
+.cmux-tabbar { min-height: 30px; padding: 0 4px; background: alpha(@window_fg_color, 0.04);
+               border-bottom: 1px solid alpha(@window_fg_color, 0.08); }
+.cmux-pane.active .cmux-tabbar { background: alpha(@window_fg_color, 0.07); }
+.cmux-tabbar.drop-target, .cmux-tab.drop-target { background: alpha(var(--accent-color), 0.25); }
+.cmux-tab { padding: 1px 4px 1px 10px; margin: 3px 1px; border-radius: 6px; font-size: 0.9em; }
+.cmux-tab:hover { background: alpha(@window_fg_color, 0.07); }
+.cmux-tab.active { background: alpha(@window_fg_color, 0.14); }
+.cmux-tab .tab-close { min-width: 18px; min-height: 18px; padding: 0; opacity: 0; }
+.cmux-tab:hover .tab-close, .cmux-tab.active .tab-close { opacity: 0.8; }
+.tabbar-button { min-width: 24px; min-height: 24px; padding: 2px; }
+.agent-blocked { color: @warning_color; }
+paned > separator { min-width: 1px; min-height: 1px; background: alpha(@window_fg_color, 0.15); }
+
+/* Browser */
+.browser-bar { padding: 3px 4px; background: alpha(@window_fg_color, 0.04); border-bottom: 1px solid alpha(@window_fg_color, 0.08); }
+.browser-bar entry { min-height: 26px; }
+
+.notifications-popover > contents { padding: 10px; }
+
+/* Workspace groups: the anchor card is the header; members sit indented under it. */
+.cmux-sidebar row.workspace.grouped { margin-left: 22px; }
+.cmux-sidebar row.workspace.group-header { margin-top: 6px; }
+.group-chevron, .group-add { min-width: 20px; min-height: 20px; padding: 0; }
+.group-add { opacity: 0; }
+row.workspace.group-header:hover .group-add { opacity: 0.8; }
+
+/* Find in Directory panel (the Mac app's right sidebar search). */
+.search-panel { padding: 8px; border-left: 1px solid alpha(@window_fg_color, 0.1); background: alpha(@window_fg_color, 0.03); }
+
+/* Right sidebar (Dock, Find): a column beside the main area with a mode switcher. */
+.right-sidebar { border-left: 1px solid alpha(@window_fg_color, 0.1); }
+.right-header { padding: 4px 6px; border-bottom: 1px solid alpha(@window_fg_color, 0.08); }
+.right-sidebar .search-panel { border-left: none; }
+
+/* Workspace status (Mac Todo / Working / In Review / Done) and checklist. */
+.status-chip { font-size: 0.72em; font-weight: 700; padding: 0 6px; border-radius: 999px; background: alpha(@window_fg_color, 0.12); }
+.status-chip.status-working { background: alpha(var(--accent-color), 0.3); }
+.status-chip.status-review { background: alpha(@warning_color, 0.3); }
+.status-chip.status-done { background: alpha(@success_color, 0.3); }
+.cmux-sidebar row.workspace.ws-done:not(:selected) { opacity: 0.6; }
+.checklist-item { min-height: 0; padding: 0; }
+.checklist-item label { font-size: 0.95em; }

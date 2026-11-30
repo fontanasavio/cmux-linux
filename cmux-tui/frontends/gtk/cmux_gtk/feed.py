@@ -1,0 +1,349 @@
+"""Feed (docs/feed.md): what agents need from you, in the right sidebar.
+
+Agents that wait for input, finished turns nobody has seen, and agents at work come from the server's agent states.
+Permission requests come from feed_hook.py: Claude Code's PermissionRequest hook connects to this app's socket and
+waits until Allow or Deny is chosen here, in the desktop notification, or the request expires.
+"""
+import json
+import os
+import shlex
+import shutil
+import time
+import uuid
+
+from gi.repository import Adw, Gio, GLib, Gtk, Pango
+
+from .conn import tabs_of
+from .feed_hook import WAIT_SECONDS, feed_socket
+
+MARKER = "#cmux-gtk-feed"
+CLAUDE_SETTINGS = os.path.expanduser("~/.claude/settings.json")
+# The PermissionRequest entries the Feed hook took over (they now run first, inside it), restored when it is turned off.
+CHAINED = os.path.join(GLib.get_user_config_dir(), "cmux-gtk", "chained-permission-hooks.json")
+
+
+# Other agents with a PreToolUse permission hook: name -> (binary, config file under ~, the event, its timeout value).
+# Codex is left out on purpose: it runs its own reviewer after this hook, so blocking here would pre-empt it.
+AGENTS = {
+    "gemini": ("Gemini", "gemini", ".gemini/settings.json", "PreToolUse", 120_000),  # milliseconds
+    "grok": ("Grok", "grok", ".grok/hooks/cmux-session.json", "PreToolUse", 120),  # seconds
+    "codebuddy": ("CodeBuddy", "codebuddy", ".codebuddy/settings.json", "PreToolUse", 120_000),
+    "factory": ("Factory", "droid", ".factory/settings.json", "PreToolUse", 120_000),
+    "qoder": ("Qoder", "qodercli", ".qoder/settings.json", "PreToolUse", 120_000),
+    "copilot": ("Copilot", "copilot", ".copilot/hooks/cmux-gtk.json", "preToolUse", 120),  # its own file, version 1
+}
+
+
+def tool_input(payload):
+    data = payload.get("tool_input", payload.get("toolArgs"))
+    if isinstance(data, str):  # Copilot sends its arguments as a JSON string
+        try:
+            data = json.loads(data)
+        except ValueError:
+            data = {"command": data}
+    return data if isinstance(data, dict) else {}
+
+
+def describe(payload):
+    """(tool name, one line saying what it wants to do) from a permission hook payload."""
+    tool = str(payload.get("tool_name") or payload.get("toolName") or "a tool")
+    data = tool_input(payload)
+    detail = next((str(data[k]) for k in ("command", "file_path", "path", "url", "pattern", "description", "prompt") if data.get(k)), "")
+    return tool, " ".join(detail.split())[:300]
+
+
+def kind_of(payload):
+    """"plan", "question" or "permission": which card and which answers a request gets."""
+    tool, data = payload.get("tool_name") or payload.get("toolName"), tool_input(payload)
+    if tool == "ExitPlanMode":
+        return "plan"
+    if tool == "AskUserQuestion" and isinstance(data.get("questions"), list) and data["questions"]:
+        return "question"
+    return "permission"
+
+
+class FeedService:
+    """The socket feed_hook.py talks to. Each request keeps its connection open until it is answered or expires."""
+
+    def __init__(self, app):
+        self.app, self.requests, self.service = app, {}, None
+        path = feed_socket()
+        try:
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            if os.path.exists(path):
+                os.unlink(path)  # this is the single app instance; a socket file left here belongs to a dead one
+            self.service = Gio.SocketService.new()
+            self.service.add_address(Gio.UnixSocketAddress.new(path), Gio.SocketType.STREAM, Gio.SocketProtocol.DEFAULT, None)
+            os.chmod(path, 0o600)
+        except (OSError, GLib.Error) as e:
+            print(f"cmux: Feed socket unavailable: {getattr(e, 'message', e)}", flush=True)
+            self.service = None
+            return
+        self.service.connect("incoming", self.on_incoming)
+        self.service.start()
+        GLib.timeout_add_seconds(5, self.expire)
+
+    def on_incoming(self, _service, connection, _source):
+        stream = Gio.DataInputStream.new(connection.get_input_stream())
+        stream.read_line_async(GLib.PRIORITY_DEFAULT, None, self.on_request, connection)
+        return True
+
+    def on_request(self, stream, result, connection):
+        try:
+            line, _ = stream.read_line_finish_utf8(result)
+            request = json.loads(line) if line and len(line) < 1_000_000 else None
+        except (GLib.Error, ValueError):
+            request = None
+        if not isinstance(request, dict) or not isinstance(request.get("payload"), dict):
+            return connection.close(None)
+        rid = uuid.uuid4().hex
+        self.requests[rid] = {"id": rid, "request": request, "connection": connection, "time": time.monotonic()}
+        self.app.on_feed_request(self.requests[rid])
+
+    def reply(self, rid, decision, message=None, **extra):
+        """`extra` carries updatedInput / updatedPermissions for the agent (see feed_hook.decision_output)."""
+        item = self.requests.pop(rid, None)
+        if item is None:
+            return
+        try:
+            answer = {"decision": decision, "message": message, **extra}
+            item["connection"].get_output_stream().write_all((json.dumps(answer) + "\n").encode(), None)
+            item["connection"].close(None)
+        except GLib.Error:
+            pass  # the agent stopped waiting; it falls back to its own prompt
+        self.app.withdraw_notification(f"cmux-feed-{rid}")
+        self.app.on_feed_changed()
+
+    def expire(self):
+        for rid, item in list(self.requests.items()):
+            if time.monotonic() - item["time"] > WAIT_SECONDS:
+                self.reply(rid, "none")
+        return GLib.SOURCE_CONTINUE
+
+
+def hook_command(first=()):
+    script = shlex.quote(os.path.join(os.path.dirname(os.path.abspath(__file__)), "feed_hook.py"))
+    chained = "".join(f" --first {shlex.quote(command)}" for command in first)
+    return f"python3 {script}{chained} {MARKER}"
+
+
+def agent_config(name):
+    return os.path.join(os.path.expanduser("~"), AGENTS[name][2])
+
+
+def agent_hook_installed(name):
+    data = read_claude_settings(agent_config(name)) or {}
+    return MARKER in json.dumps(data.get("hooks") or {})
+
+
+def set_agent_hook(name, enabled):
+    """Add or remove the Feed's permission hook in another agent's config, keeping everything else in it."""
+    label, _binary, _rel, event, timeout = AGENTS[name]
+    path = agent_config(name)
+    data = read_claude_settings(path)
+    if data is None:
+        raise ValueError(f"{path} is not valid JSON; edit it first")
+    hooks = data.setdefault("hooks", {})
+    entries = [e for e in hooks.get(event) or [] if MARKER not in json.dumps(e)]
+    if enabled:
+        script = shlex.quote(os.path.join(os.path.dirname(os.path.abspath(__file__)), "feed_hook.py"))
+        command = f"python3 {script} --source {name} {MARKER}"
+        if name == "copilot":
+            data["version"] = 1
+            entries.append({"type": "command", "bash": command, "timeoutSec": timeout})
+        else:
+            entries.append({"hooks": [{"type": "command", "command": command, "timeout": timeout}]})
+    if entries:
+        hooks[event] = entries
+    else:
+        hooks.pop(event, None)
+    if name == "copilot" and not enabled and not hooks:
+        if os.path.exists(path):
+            os.unlink(path)  # the whole file is ours
+        return
+    write_json(path, data)
+
+
+def read_claude_settings(path=None):
+    path = path or CLAUDE_SETTINGS
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        return None  # unreadable: never overwrite it
+
+
+def hook_installed():
+    data = read_claude_settings() or {}
+    entries = (data.get("hooks") or {}).get("PermissionRequest") or []
+    return any(MARKER in str(h.get("command", "")) for e in entries if isinstance(e, dict) for h in e.get("hooks") or [])
+
+
+def write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+
+
+def set_hook(enabled):
+    """Turn the Feed's PermissionRequest hook on or off in ~/.claude/settings.json.
+
+    On: the other PermissionRequest hooks (an automatic reviewer such as juri.js) move inside it and run first, so the
+    Feed only asks when none of them decides. Off: those entries come back exactly as they were."""
+    data = read_claude_settings()
+    if data is None:
+        raise ValueError(f"{CLAUDE_SETTINGS} is not valid JSON; edit it first")
+    hooks = data.setdefault("hooks", {})
+    entries = [e for e in hooks.get("PermissionRequest") or [] if isinstance(e, dict)]
+    ours = [e for e in entries if any(MARKER in str(h.get("command", "")) for h in e.get("hooks") or [])]
+    others = [e for e in entries if e not in ours]
+    if enabled:
+        if not ours:
+            write_json(CHAINED, others)
+            first = [h["command"] for e in others for h in e.get("hooks") or [] if h.get("type") == "command" and h.get("command")]
+            seconds = 300 * len(first) + 130  # the chained hooks' time, then the Feed's
+            hook = {"type": "command", "command": hook_command(first), "timeout": seconds}
+            status = next((h["statusMessage"] for e in others for h in e.get("hooks") or [] if h.get("statusMessage")), None)
+            if status:  # keep showing what the first reviewer shows while it runs
+                hook["statusMessage"] = status
+            entries = [{"matcher": "*", "hooks": [hook]}]
+    else:
+        try:
+            with open(CHAINED, encoding="utf-8") as f:
+                restored = json.load(f)
+        except (OSError, ValueError):
+            restored = []
+        entries = others + [e for e in restored if isinstance(e, dict)] if ours else entries
+        if ours and os.path.exists(CHAINED):
+            os.unlink(CHAINED)
+    if entries:
+        hooks["PermissionRequest"] = entries
+    else:
+        hooks.pop("PermissionRequest", None)
+    backup = CLAUDE_SETTINGS + ".cmux-gtk.bak"
+    if os.path.exists(CLAUDE_SETTINGS) and not os.path.exists(backup):
+        shutil.copy2(CLAUDE_SETTINGS, backup)
+    write_json(CLAUDE_SETTINGS, data)
+
+
+class FeedPanel(Gtk.Box):
+    def __init__(self, win):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_top=8, margin_start=8, margin_end=8)
+        self.win = win
+        self.list = Gtk.ListBox(css_classes=["boxed-list"], selection_mode=Gtk.SelectionMode.NONE, valign=Gtk.Align.START)
+        self.list.connect("row-activated", lambda _l, row: getattr(row, "surface", None) is not None and win.jump_to_surface(row.surface))
+        self.empty = Adw.StatusPage(icon_name="object-select-symbolic", title="Nothing needs you",
+                                    description="Agents that wait for input, permission requests and finished turns show up here.",
+                                    vexpand=True)
+        self.stack = Gtk.Stack(vexpand=True)
+        self.stack.add_named(Gtk.ScrolledWindow(child=self.list, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER), "list")
+        self.stack.add_named(self.empty, "empty")
+        self.append(self.stack)
+
+    def surface_of(self, terminal_id):
+        for ws in (self.win.tree or {}).get("workspaces", []):
+            for _pane, tab in tabs_of(ws):
+                if terminal_id and tab.get("terminal_id") == terminal_id:
+                    return tab["surface"], ws
+        return None, None
+
+    def refresh(self):
+        self.list.remove_all()
+        win, feed = self.win, getattr(self.win.app, "feed", None)
+        count = 0
+        for item in list(feed.requests.values()) if feed else []:
+            surface, ws = self.surface_of(item["request"].get("terminal_id"))
+            if surface is None and win.app.windows() and win is not win.app.windows()[0]:
+                continue  # a request from no visible terminal shows in the first window only
+            self.list.append(self.permission_row(item, surface, ws))
+            count += 1
+        groups = {"blocked": [], "done": [], "working": []}
+        for ws in (win.tree or {}).get("workspaces", []):
+            for _pane, tab in tabs_of(ws):
+                status = win.agent_status(tab)
+                if status in groups:
+                    groups[status].append((ws, tab))
+        for status, icon, label in (("blocked", "dialog-warning-symbolic", "Needs input"), ("done", "object-select-symbolic", "Finished"),
+                                    ("working", "content-loading-symbolic", "Working")):
+            for ws, tab in groups[status]:
+                note = next((n["body"] or n["title"] for n in win.notifications.items if n["surface"] == tab["surface"]), "")
+                row = Adw.ActionRow(title=win.tab_title(tab), activatable=True, use_markup=False,
+                                    subtitle=" · ".join(filter(None, [label, win.workspace_title(ws), note])), subtitle_lines=2)
+                row.add_prefix(Gtk.Image(icon_name=icon))
+                row.surface = tab["surface"]
+                self.list.append(row)
+                count += 1
+        self.stack.set_visible_child_name("list" if count else "empty")
+
+    def permission_row(self, item, surface, ws):
+        request, payload = item["request"], item["request"]["payload"]
+        tool, detail = describe(payload)
+        data, agent = tool_input(payload), str(request.get("agent") or "agent")
+        kind = kind_of(payload)
+        reply = lambda decision, **extra: self.win.app.feed.reply(item["id"], decision, **extra)  # noqa: E731
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_top=8, margin_bottom=8, margin_start=10, margin_end=10)
+        heading = {"plan": "finished planning", "question": "is asking"}.get(kind, f"wants to use {tool}")
+        box.append(Gtk.Label(label=f"{agent.title()} {heading}", xalign=0, css_classes=["heading"], wrap=True))
+        buttons = Gtk.Box(spacing=6, halign=Gtk.Align.END)
+        if kind == "plan":  # the plan in full; Keep Planning sends what you typed as the change to make
+            text = Gtk.Label(label=str(data.get("plan") or ""), xalign=0, yalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, selectable=True)
+            box.append(Gtk.ScrolledWindow(child=text, max_content_height=320, propagate_natural_height=True, hscrollbar_policy=Gtk.PolicyType.NEVER))
+            feedback = Gtk.Entry(placeholder_text="What to change (optional)")
+            box.append(feedback)
+
+            def keep_planning():
+                wanted = feedback.get_text().strip()
+                reply("deny", message=f"User rejected the plan via cmux Feed and wants this change: {wanted}" if wanted
+                      else "User rejected the plan via cmux Feed.")
+            choices = [("Keep Planning", "destructive-action", keep_planning),
+                       ("Approve", "", lambda: reply("allow", updatedInput=data)),
+                       ("Approve, Auto Mode", "suggested-action", lambda: reply(
+                           "allow", updatedInput=data, updatedPermissions=[{"type": "setMode", "mode": "auto", "destination": "session"}]))]
+        elif kind == "question":  # each question with its options; Submit answers them all
+            picks = []
+            for question in data["questions"]:
+                if not isinstance(question, dict):
+                    continue
+                title = " · ".join(filter(None, [str(question.get("header") or ""), str(question.get("question") or "")]))
+                box.append(Gtk.Label(label=title, xalign=0, wrap=True, css_classes=["caption-heading"]))
+                group, checks = None, []
+                for option in question.get("options") or []:
+                    label = str(option.get("label") if isinstance(option, dict) else option)
+                    check = Gtk.CheckButton(label=label, tooltip_text=str(option.get("description") or "") if isinstance(option, dict) else None)
+                    if not question.get("multiSelect"):  # a radio group
+                        check.set_group(group)
+                        group = group or check
+                    checks.append((label, check))
+                    box.append(check)
+                picks.append((str(question.get("question") or f"Answer {len(picks) + 1}"), checks))
+
+            def submit():
+                answers = {q: ", ".join(label for label, check in checks if check.get_active()) for q, checks in picks}
+                reply("allow", updatedInput={**data, "answers": answers})
+            choices = [("Answer in Terminal", "", lambda: reply("none")), ("Submit", "suggested-action", submit)]
+        else:
+            if detail:
+                box.append(Gtk.Label(label=detail, xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, lines=4,
+                                     ellipsize=Pango.EllipsizeMode.END, css_classes=["monospace", "caption"]))
+            choices = [("Deny", "destructive-action", lambda: reply("deny"))]
+            suggestions = payload.get("permission_suggestions")
+            if agent == "claude" and isinstance(suggestions, list) and suggestions:  # Claude's own "don't ask again" rules
+                choices.append(("Always Allow", "", lambda: reply("allow", updatedPermissions=suggestions)))
+            choices.append(("Allow", "suggested-action", lambda: reply("allow")))
+        for note in request.get("context") or []:  # what the automatic reviewers said before asking you
+            box.append(Gtk.Label(label=str(note), xalign=0, wrap=True, css_classes=["caption", "warning"]))
+        if ws is not None:
+            box.append(Gtk.Label(label=f"{self.win.workspace_title(ws)}", xalign=0, css_classes=["dim-label", "caption"]))
+        for label, css, fn in choices:
+            button = Gtk.Button(label=label, css_classes=[css] if css else [])
+            button.connect("clicked", lambda _b, fn=fn: fn())
+            buttons.append(button)
+        box.append(buttons)
+        row = Gtk.ListBoxRow(child=box, activatable=surface is not None)
+        row.surface = surface
+        return row
