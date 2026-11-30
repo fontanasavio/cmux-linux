@@ -1,0 +1,689 @@
+"""End-to-end check of the frontend's protocol path against a real cmux-tui server.
+
+Run: CMUX_TUI_BIN=.build/cmux/cmux-tui/target/release/cmux-tui python3 -m unittest test_cmux_gtk
+"""
+import base64
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+import unittest.mock
+
+from gi.repository import GLib
+
+import cmux_gtk
+
+EXE = os.environ.get("CMUX_TUI_BIN") or shutil.which("cmux-tui")
+
+
+@unittest.skipUnless(EXE, "set CMUX_TUI_BIN to a built cmux-tui")
+class ProtocolTest(unittest.TestCase):
+    def setUp(self):
+        self.runtime = tempfile.mkdtemp(prefix="cmux-gtk-")
+        # Socket, session registry and agent shims all stay in the temp dir, never in the user's home.
+        self.env = {**os.environ, "XDG_RUNTIME_DIR": self.runtime,
+                    "XDG_STATE_HOME": os.path.join(self.runtime, "state"),
+                    "XDG_DATA_HOME": os.path.join(self.runtime, "data")}
+        self.session = f"gtk-test-{os.getpid()}"
+        self.server = subprocess.Popen([EXE, "server", "start", "--session", self.session], env=self.env,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.old_runtime = os.environ.get("XDG_RUNTIME_DIR")
+        os.environ["XDG_RUNTIME_DIR"] = self.runtime  # socket_path() must find the same place
+        self.path = cmux_gtk.socket_path(self.session)
+        self.loop = GLib.MainLoop()
+
+    def tearDown(self):
+        self.close_terminals()  # `server stop` keeps terminal hosts running for a later owner; end them for good
+        subprocess.run([EXE, "server", "stop", "--session", self.session], env=self.env, capture_output=True, timeout=10)
+        try:
+            self.server.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.server.kill()
+        shutil.rmtree(self.runtime, ignore_errors=True)
+        if self.old_runtime is None:
+            os.environ.pop("XDG_RUNTIME_DIR", None)
+        else:
+            os.environ["XDG_RUNTIME_DIR"] = self.old_runtime
+
+    def close_terminals(self):
+        import json
+        import socket
+        try:
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.connect(self.path)
+                stream = sock.makefile("rw")
+
+                def send(message):
+                    stream.write(json.dumps(message) + "\n")
+                    stream.flush()
+                    while "event" in (reply := json.loads(stream.readline())):
+                        pass
+                    return reply
+                tree = send({"id": 1, "cmd": "list-workspaces"})["data"]
+                for ws in tree["workspaces"]:
+                    for tab in cmux_gtk.conn.tabs_of(ws):
+                        if tab[1].get("terminal_resource_id"):
+                            send({"protocol": "cmux.protocol/2", "type": "request", "id": "c", "operation": "terminal.close",
+                                  "idempotency_key": f"test-close-{tab[1]['terminal_resource_id']}",
+                                  "params": {"machine": "current", "session": "current", "terminal": tab[1]["terminal_resource_id"]}})
+        except (OSError, ValueError, KeyError):
+            pass
+
+    def run_until(self, done, seconds=15):
+        timer = GLib.timeout_add_seconds(seconds, self.loop.quit)
+        poll = GLib.timeout_add(50, lambda: (self.loop.quit() if done() else None) or True)
+        self.loop.run()
+        GLib.source_remove(timer)
+        GLib.source_remove(poll)
+        return done()
+
+    def kill_session(self):
+        """A reboot: the server and every terminal host and shell of this test session die at once."""
+        import signal
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                with open(f"/proc/{pid}/environ", "rb") as f:
+                    mine = f"XDG_RUNTIME_DIR={self.runtime}".encode() in f.read().split(b"\0")
+                if mine and int(pid) != os.getpid():
+                    os.kill(int(pid), signal.SIGKILL)
+            except (OSError, ProcessLookupError):
+                pass
+        self.server.wait(timeout=5)
+        self.server.stderr.close()
+
+    def test_reboot_restores_layout_tabs_and_text(self):
+        """After a reboot the server kept the workspace but not its terminals; the Mac rebuilds them from its snapshot."""
+        from types import SimpleNamespace
+
+        from cmux_gtk import restore
+        self.assertTrue(self.run_until(lambda: os.path.exists(self.path), 5), "server socket never appeared")
+        replies = {}
+
+        def call(ctl, cmd, **params):
+            key = object()
+            (ctl.request if "." in cmd else ctl.call)(cmd, lambda m: replies.__setitem__(key, m), **params)
+            self.run_until(lambda: key in replies)
+            return replies.pop(key)
+
+        ctl = cmux_gtk.Conn(self.path, lambda ev: None, lambda: None)
+        ws = call(ctl, "create-workspace", name="proj")["data"]
+        layout = {"type": "split", "dir": "right", "ratio": 0.3, "a": {"type": "leaf", "cwd": "/tmp"}, "b": {"type": "leaf"}}
+        (a, b) = call(ctl, "apply-layout", workspace=ws["workspace"], layout=layout)["data"]["panes"]
+        logs = call(ctl, "new-tab", pane=b["pane"], cwd="/")["data"]["surface"]
+        call(ctl, "rename-surface", surface=logs, name="logs")
+        call(ctl, "send", surface=a["surface"], text="echo restore-$((6*7))\r")
+        self.assertTrue(self.run_until(lambda: "restore-42" in call(ctl, "read-screen", surface=a["surface"])["data"]["text"]))
+
+        folder = os.path.join(self.runtime, "scrollback")
+        saved = lambda: [n for n in os.listdir(folder) if n.endswith(".txt")] if os.path.isdir(folder) else []
+        win = SimpleNamespace(ctl=ctl, session=self.session, closed=False, connected=lambda: True, restore_checked=False,
+                              captured={}, meta=SimpleNamespace(cwd={}), state={"workspaces": {}, "browser_urls": {}},
+                              save_state=lambda: None, toast=self.fail, close_surface=None)
+        with unittest.mock.patch.object(restore, "scrollback_dir", lambda _s: folder):
+            win.tree = call(ctl, "list-workspaces")["data"]
+            restore.check(win)  # the first boot it sees is only remembered
+            restore.autosave(win)
+            self.assertTrue(self.run_until(lambda: len(saved()) == 3 and ws["key"] in win.state["snapshot"]["workspaces"]))
+
+            ctl.close()
+            self.kill_session()
+            self.server = subprocess.Popen([EXE, "server", "start", "--session", self.session], env=self.env,
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            self.assertTrue(self.run_until(lambda: cmux_gtk.conn.reachable(self.path), 10), "server did not come back")
+            win.ctl = ctl = cmux_gtk.Conn(self.path, lambda ev: None, lambda: None)
+            win.tree, win.restore_checked = call(ctl, "list-workspaces")["data"], False
+            self.assertEqual(win.tree["workspaces"][0]["screens"], [])  # what the person saw: the workspace, no terminals
+            restore.check(win)
+
+            def rebuilt():
+                screens = call(ctl, "list-workspaces")["data"]["workspaces"][0]["screens"]
+                panes = screens[0]["panes"] if screens else []
+                return len(panes) == 2 and [len(p["tabs"]) for p in panes] == [1, 2] and panes
+            self.assertTrue(self.run_until(rebuilt), call(ctl, "list-workspaces")["data"])
+            left, right = rebuilt()
+            self.assertEqual(right["tabs"][1].get("name"), "logs")
+            text = lambda: call(ctl, "read-screen", surface=left["tabs"][0]["surface"])["data"]["text"]
+            self.assertTrue(self.run_until(lambda: "restore-42" in text()), text())
+            self.assertNotIn("printf", text())  # the replay command's echo is cleared
+            self.assertTrue(self.run_until(lambda: not saved()), saved())  # each shell removes the file it printed
+            restore.check(win)  # the same boot again rebuilds nothing
+            self.assertEqual(len(call(ctl, "list-workspaces")["data"]["workspaces"][0]["screens"]), 1)
+        ctl.close()
+
+    def test_attach_send_and_read_output(self):
+        self.assertTrue(self.run_until(lambda: os.path.exists(self.path), 5), "server socket never appeared")
+        seen = {"identify": None, "output": b""}
+
+        def on_attach_event(ev):
+            if ev["event"] in ("vt-state", "output"):
+                seen["output"] += base64.b64decode(ev["data"])
+
+        ctl = cmux_gtk.Conn(self.path, lambda ev: None, lambda: None)
+
+        def on_tree(msg):
+            self.assertTrue(msg["ok"], msg)
+            ws = cmux_gtk.active(msg["data"]["workspaces"])
+            if ws is None:  # empty session: make one, then look again
+                return ctl.call("new-workspace", lambda m: ctl.call("list-workspaces", on_tree))
+            surface = cmux_gtk.surfaces_of(ws)[0]
+            attach = cmux_gtk.Conn(self.path, on_attach_event, lambda: None)
+            attach.call("attach-surface", lambda m: ctl.call("send", surface=surface, text="echo cmux-gtk-$((6*7))\r"),
+                        surface=surface)
+
+        def on_identify(msg):
+            seen["identify"] = msg
+            ctl.call("list-workspaces", on_tree)
+
+        ctl.call("identify", on_identify)
+        self.run_until(lambda: b"cmux-gtk-42" in seen["output"])
+        self.assertEqual(seen["identify"]["data"]["protocol"], cmux_gtk.PROTOCOL)
+        self.assertIn(b"cmux-gtk-42", seen["output"], seen["output"][-500:])
+
+
+class HelperTest(unittest.TestCase):
+    """The frontend's own logic, without a server or a window."""
+
+    def test_terminal_query_replies_are_not_sent_twice(self):
+        from types import SimpleNamespace
+
+        from cmux_gtk.terminal import Term
+        sent = []
+        fake = SimpleNamespace(user_input=False, surface=4, conn=SimpleNamespace(call=lambda cmd, **p: sent.append(p["text"])))
+        Term.on_commit(fake, None, "\x1b[3;1R", 0)  # VTE answering a cursor-position query on its own
+        Term.on_commit(fake, None, "é", 0)  # an input-method commit outside a key event still goes through
+        fake.user_input = True
+        Term.on_commit(fake, None, "\x1b[A", 0)  # the Up key
+        self.assertEqual(sent, ["é", "\x1b[A"])
+
+    def test_replay_lands_on_the_server_grid(self):
+        """A new tab's replay reached a VTE not yet on screen (80x24): its 38 line feeds scrolled 14 lines into history
+        and the prompt showed mid-pane once the widget grew to 39 rows."""
+        import time
+
+        from gi.repository import Vte
+
+        from cmux_gtk.terminal import Term
+        vte = Vte.Terminal()
+        Term.replay(vte, 105, 39, base64.b64encode(b"\r\n" * 38 + b"\x1b[1;1H$ ").decode())
+        deadline = time.monotonic() + 2
+        while vte.get_cursor_position()[0] != 2 and time.monotonic() < deadline:  # VTE parses fed bytes on the main loop
+            GLib.MainContext.default().iteration(False)
+        self.assertEqual((vte.get_column_count(), vte.get_row_count()), (105, 39))
+        self.assertEqual(vte.get_cursor_position(), (2, 0))
+
+    def test_listening_ports_from_ss_and_netstat(self):
+        from cmux_gtk.metadata import parse_listeners
+        out = parse_listeners('LISTEN 0 512 127.0.0.1:3000 0.0.0.0:* users:(("node",pid=41,fd=22),("node",pid=42,fd=22))\n'
+                              'LISTEN 0 4096 [::]:5173 [::]:* users:(("vite",pid=43,fd=3))\n'
+                              "tcp 0 0 0.0.0.0:8080 0.0.0.0:* LISTEN 44/python3\n"
+                              "LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\n")
+        self.assertEqual(out, {41: {3000}, 42: {3000}, 43: {5173}, 44: {8080}})
+
+    def test_git_branch_from_repo_and_worktree(self):
+        from cmux_gtk.metadata import git_info
+        root = tempfile.mkdtemp(prefix="cmux-gtk-git-")
+        self.addCleanup(shutil.rmtree, root, True)
+        os.makedirs(os.path.join(root, "repo/.git/worktrees/wt"))
+        os.makedirs(os.path.join(root, "repo/src/deep"))
+        os.makedirs(os.path.join(root, "wt"))
+        with open(os.path.join(root, "repo/.git/HEAD"), "w") as f:
+            f.write("ref: refs/heads/issue-5323-sidebar\n")
+        with open(os.path.join(root, "repo/.git/worktrees/wt/HEAD"), "w") as f:
+            f.write("0123456789abcdef\n")
+        with open(os.path.join(root, "wt/.git"), "w") as f:
+            f.write("gitdir: ../repo/.git/worktrees/wt\n")
+        self.assertEqual(git_info(os.path.join(root, "repo/src/deep")), (os.path.join(root, "repo"), "issue-5323-sidebar", True))
+        self.assertEqual(git_info(os.path.join(root, "wt")), (os.path.join(root, "wt"), "0123456", False))  # detached
+        self.assertIsNone(git_info(root))
+
+    def test_address_bar_input(self):
+        from cmux_gtk.browser import normalize_url
+        engine = "https://search.example/?q=%s"
+        self.assertEqual(normalize_url("example.com", engine), "https://example.com")
+        self.assertEqual(normalize_url("localhost:3000", engine), "http://localhost:3000")
+        self.assertEqual(normalize_url("127.0.0.1:8080/x", engine), "http://127.0.0.1:8080/x")
+        self.assertEqual(normalize_url("https://a.b/c", engine), "https://a.b/c")
+        self.assertEqual(normalize_url("about:blank", engine), "about:blank")
+        self.assertEqual(normalize_url("split panes", engine), "https://search.example/?q=split%20panes")
+        self.assertEqual(normalize_url("localhost.evil.com", engine), "https://localhost.evil.com")  # not plain http
+
+    def test_drag_payloads_stay_in_their_session(self):
+        from cmux_gtk.panes import parse_payload, payload
+        self.assertEqual(parse_payload(payload("tab", "main", 5), "main"), ("tab", 5))
+        self.assertEqual(parse_payload(payload("ws", "main-2", 3), "main-2"), ("ws", 3))
+        self.assertIsNone(parse_payload(payload("tab", "main-2", 5), "main"))  # another window's surface 5
+        self.assertIsNone(parse_payload("tab:x", "main"))  # text dragged in from elsewhere
+        self.assertIsNone(parse_payload("hello world", "main"))
+
+    def test_custom_commands_are_validated_and_project_ones_confirm(self):
+        import json
+
+        from cmux_gtk.palette import custom_commands
+        root = tempfile.mkdtemp(prefix="cmux-gtk-cmds-")
+        self.addCleanup(shutil.rmtree, root, True)
+        os.makedirs(os.path.join(root, "proj/src"))
+        with open(os.path.join(root, "proj/cmux.json"), "w") as f:
+            json.dump({"commands": [{"name": "Test", "command": "npm test", "confirm": False},
+                                    {"name": 123, "command": 1}, "junk", {"name": "No command"}]}, f)
+        commands = custom_commands(os.path.join(root, "proj/src"))
+        project = [c for c in commands if not c["global"]]
+        self.assertEqual([(c["name"], c["command"], c["global"]) for c in project], [("Test", "npm test", False)])
+        with open(os.path.join(root, "proj/cmux.json"), "w") as f:
+            json.dump({"commands": 5}, f)
+        self.assertEqual([c for c in custom_commands(os.path.join(root, "proj")) if not c["global"]], [])
+
+    def test_pins_and_groups_order_the_sidebar(self):
+        from cmux_gtk import organize
+        ws = [{"id": i, "key": k} for i, k in enumerate("abcdef", start=1)]
+        state = {"workspaces": {"e": {"pinned": True}, "b": {"group": "g1"}, "d": {"group": "g1"}, "f": {"group": "gone"}},
+                 "groups": {"g1": {"name": "Group 1", "anchor": "d"}}}
+        # e is pinned to the top; group g1 (anchor d first, then b) sits where its first member b was; f's group is gone.
+        self.assertEqual(organize.desired_order(state, ws), [5, 1, 4, 2, 3, 6])
+        self.assertEqual(organize.next_move([1, 2, 3, 4, 5, 6], [5, 1, 4, 2, 3, 6]), (5, 0))
+        self.assertIsNone(organize.next_move([5, 1, 4, 2, 3, 6], [5, 1, 4, 2, 3, 6]))
+        state["groups"]["g1"]["pinned"] = True
+        self.assertEqual(organize.desired_order(state, ws)[:3], [4, 2, 5])  # pinned rows keep their relative order
+        # The anchor closes: its next member takes over; an emptied group disappears.
+        self.assertTrue(organize.normalize(state, [w for w in ws if w["key"] != "d"]))
+        self.assertEqual(state["groups"]["g1"]["anchor"], "b")
+        self.assertTrue(organize.normalize(state, [w for w in ws if w["key"] not in "bd"]))
+        self.assertEqual(state["groups"], {})
+
+    def test_cmux_json_workspace_layout(self):
+        from cmux_gtk import layouts
+        definition = {"cwd": "app", "layout": {"direction": "horizontal", "split": 0.7, "children": [
+            {"pane": {"surfaces": [{"type": "terminal", "command": "npm run dev", "name": "dev"}, {"type": "browser", "url": "http://localhost:3000"}]}},
+            {"direction": "vertical", "children": [{"pane": {"surfaces": [{"type": "terminal", "cwd": "../docs"}]}},
+                                                   {"pane": {"surfaces": [{"type": "terminal", "focus": True}]}}]}]}}
+        layout, panes, cwd = layouts.plan(definition, "/proj")
+        self.assertEqual(cwd, "/proj/app")
+        self.assertEqual(layout, {"type": "split", "dir": "right", "ratio": 0.7,
+                                  "a": {"type": "leaf", "cwd": "/proj/app"},
+                                  "b": {"type": "split", "dir": "down", "ratio": 0.5,
+                                        "a": {"type": "leaf", "cwd": "/proj/docs"}, "b": {"type": "leaf", "cwd": "/proj/app"}}})
+        self.assertEqual([[s["kind"] for s in pane] for pane in panes], [["terminal", "browser"], ["terminal"], ["terminal"]])
+        self.assertTrue(panes[2][0]["focus"])
+        for bad in ({"layout": {"direction": "diagonal", "children": [{}, {}]}}, {"layout": {"pane": {"surfaces": []}}},
+                    {"layout": {"direction": "vertical", "children": [{"pane": {"surfaces": [{}]}}]}}, "nope"):
+            with self.assertRaises(ValueError):
+                layouts.plan(bad, "/proj")
+        self.assertEqual(layouts.env_line({"API_URL": "http://x y", "bad-name": "1"}), "export API_URL='http://x y'")
+
+    def test_find_in_directory_output(self):
+        from cmux_gtk.search import parse_match
+        rg = '{"type":"match","data":{"path":{"text":"/r/a.py"},"lines":{"text":"x = 1\\n"},"line_number":3}}'
+        self.assertEqual(parse_match(rg, "/r"), ("/r/a.py", 3, "x = 1"))
+        self.assertIsNone(parse_match('{"type":"begin","data":{}}', "/r"))
+        self.assertEqual(parse_match("src/a.py\x0012\x00def f():", "/r"), ("/r/src/a.py", 12, "def f():"))  # git grep -z
+        self.assertEqual(parse_match("/r/b.txt\x007:a:b", "/r"), ("/r/b.txt", 7, "a:b"))  # grep -Z
+        self.assertIsNone(parse_match("Binary file x matches", "/r"))
+
+    def test_find_in_directory_finishes_with_matches(self):
+        """Search output was read line by line, which cut lines at their NULs and never saw the end of output."""
+        import time
+        from types import SimpleNamespace
+
+        from cmux_gtk.search import SearchPanel
+        for use_git in (False, True):
+            root = tempfile.mkdtemp(prefix="cmux-gtk-search-")
+            self.addCleanup(shutil.rmtree, root, True)
+            os.makedirs(os.path.join(root, "src"))
+            with open(os.path.join(root, "src", "a.py"), "w") as f:
+                f.write("x = 1\ndef Detach(widget):\n    pass\n")
+            if use_git:  # git grep path, with an untracked file
+                subprocess.run(["git", "init", "-q", root], check=True)
+            panel = SearchPanel(SimpleNamespace(show_search=lambda on: None))
+            panel.start(root)
+            panel.entry.set_text("detach")
+            panel.run()
+            deadline = time.monotonic() + 5
+            while panel.status.get_label() in ("", "Searching…") and time.monotonic() < deadline:
+                GLib.MainContext.default().iteration(False)
+            self.assertEqual(panel.status.get_label(), "1 matches", f"git={use_git}")
+            self.assertEqual([r.match for r in panel.list if hasattr(r, "match")], [(os.path.join(root, "src", "a.py"), 2)])
+
+    def test_default_terminal_arguments(self):
+        from cmux_gtk.app import CliError, parse_args
+        args = parse_args(["--working-directory", "/tmp", "--title", "logs", "-e", "tail", "-f", "x.log"])
+        self.assertEqual((args.working_directory, args.title, args.command), ("/tmp", "logs", ["tail", "-f", "x.log"]))
+        self.assertEqual(parse_args(["--", "htop", "-d", "5"]).command, ["htop", "-d", "5"])
+        for bad in (["--bogus"], ["-e"], ["--session"]):
+            with self.assertRaises(CliError):
+                parse_args(bad)
+
+    def test_plain_click_leaves_one_selected_workspace(self):
+        """A clicked card stayed selected after switching: the one-click MULTIPLE ListBox adds rows to the selection."""
+        from types import SimpleNamespace
+
+        from gi.repository import Gdk, Gtk
+
+        from cmux_gtk.window import Window
+        sidebar, switched = Gtk.ListBox(selection_mode=Gtk.SelectionMode.MULTIPLE), []
+        rows = [Gtk.ListBoxRow() for _ in range(2)]
+        for ident, row in enumerate(rows):
+            row.id = ident
+            sidebar.append(row)
+        sidebar.select_row(rows[0])
+        sidebar.select_row(rows[1])  # what GTK's own click did: the earlier card stays selected
+        win = SimpleNamespace(sidebar=sidebar, get_display=Gdk.Display.get_default, select_workspace=switched.append)
+        Window.on_workspace_clicked(win, sidebar, rows[1])
+        self.assertEqual(sidebar.get_selected_rows(), [rows[1]])
+        self.assertEqual(switched, [1])
+
+    def test_closing_a_terminal_tab_ends_its_terminal(self):
+        """close-surface alone left every closed tab's shell running unseen on the server."""
+        from types import SimpleNamespace
+
+        from cmux_gtk.window import Window
+        sent = []
+        ctl = SimpleNamespace(call=lambda cmd, cb=None, **p: sent.append((cmd, p)),
+                              request=lambda op, cb=None, **p: (sent.append((op, p)), cb({"ok": False})))
+        win = SimpleNamespace(ctl=ctl, toast=lambda text: sent.append(("toast", text)))
+        term = {"surface": 1, "kind": "pty", "terminal_id": "t1", "terminal_resource_id": "term_1"}
+        copy = {"surface": 2, "kind": "pty", "terminal_id": "t1", "terminal_resource_id": "term_1"}
+        web = {"surface": 3, "kind": "browser", "terminal_id": None}
+        tree = {"workspaces": [{"screens": [{"panes": [{"tabs": [term, web]}]}]}]}
+        Window.close_tab(win, term, tree)  # its only placement: end the terminal; refused here, so fall back
+        self.assertEqual(sent, [("terminal.close", {"idempotency_key": "cmux-gtk-close-t1", "terminal": "term_1"}),
+                                ("toast", "The tab closed, but its terminal may still be running on the server"),
+                                ("close-surface", {"surface": 1})])
+        sent.clear()
+        Window.close_tab(win, web, tree)
+        self.assertEqual(sent, [("close-surface", {"surface": 3})])
+        sent.clear()
+        shared = {"workspaces": [{"screens": [{"panes": [{"tabs": [term]}, {"tabs": [copy]}]}]}]}
+        Window.close_tab(win, term, shared)  # also shown elsewhere: only this placement goes
+        self.assertEqual(sent, [("close-surface", {"surface": 1})])
+
+    def test_feed_hook_output_and_install(self):
+        import json
+
+        from cmux_gtk import feed
+        from cmux_gtk.feed_hook import decision_output
+        self.assertEqual(decision_output({"decision": "allow"}),
+                         {"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "allow"}}})
+        self.assertEqual(decision_output({"decision": "deny"})["hookSpecificOutput"]["decision"]["behavior"], "deny")
+        self.assertIsNone(decision_output({"decision": "none"}))  # no answer: Claude asks as usual
+        self.assertIsNone(decision_output(None))
+        self.assertEqual(feed.describe({"tool_name": "Bash", "tool_input": {"command": "rm -rf\n build"}}), ("Bash", "rm -rf build"))
+        home = tempfile.mkdtemp(prefix="cmux-gtk-claude-")
+        self.addCleanup(shutil.rmtree, home, True)
+        path = os.path.join(home, "settings.json")
+        theirs = {"matcher": "*", "hooks": [{"type": "command", "command": "node ~/.claude/hooks/juri.js"}]}
+        with open(path, "w") as f:
+            json.dump({"model": "x", "hooks": {"PermissionRequest": [theirs], "Stop": [{"hooks": []}]}}, f)
+        for name, value in (("CLAUDE_SETTINGS", path), ("CHAINED", os.path.join(home, "chained.json"))):
+            self.addCleanup(setattr, feed, name, getattr(feed, name))
+            setattr(feed, name, value)
+        feed.set_hook(True)
+        feed.set_hook(True)  # twice: still one entry
+        data = json.load(open(path))
+        commands = [h["command"] for e in data["hooks"]["PermissionRequest"] for h in e["hooks"]]
+        self.assertEqual(len(commands), 1)  # the reviewer now runs first, inside the Feed hook
+        self.assertIn("--first 'node ~/.claude/hooks/juri.js'", commands[0])
+        self.assertTrue(feed.hook_installed())
+        self.assertEqual(data["model"], "x")
+        feed.set_hook(False)  # the reviewer's entry comes back exactly as it was
+        self.assertEqual(json.load(open(path))["hooks"]["PermissionRequest"], [theirs])
+        self.assertFalse(feed.hook_installed())
+        self.assertTrue(os.path.exists(path + ".cmux-gtk.bak"))
+        with open(path, "w") as f:
+            f.write("{broken")
+        with self.assertRaises(ValueError):  # never overwrite a file it cannot read
+            feed.set_hook(True)
+
+    def test_feed_answers_questions_plans_and_other_agents(self):
+        import json
+
+        from cmux_gtk import feed
+        from cmux_gtk.feed_hook import decision_output
+        question = {"tool_name": "AskUserQuestion", "tool_input": {"questions": [{"question": "Which DB?", "options": [{"label": "Postgres"}]}]}}
+        self.assertEqual([feed.kind_of(p) for p in (question, {"tool_name": "ExitPlanMode"}, {"tool_name": "Bash"},
+                                                   {"tool_name": "AskUserQuestion", "tool_input": {}})],
+                         ["question", "plan", "permission", "permission"])
+        answered = {"decision": "allow", "updatedInput": {**question["tool_input"], "answers": {"Which DB?": "Postgres"}}}
+        self.assertEqual(decision_output(answered)["hookSpecificOutput"]["decision"]["updatedInput"]["answers"], {"Which DB?": "Postgres"})
+        rules = [{"type": "addRules", "rules": [{"toolName": "Bash"}], "behavior": "allow", "destination": "session"}]
+        self.assertEqual(decision_output({"decision": "allow", "updatedPermissions": rules})["hookSpecificOutput"]["decision"],
+                         {"behavior": "allow", "updatedPermissions": rules})
+        # Other agents get a PreToolUse decision; answers travel as the reason, since they cannot take an updated input.
+        self.assertEqual(decision_output({"decision": "allow"}, "gemini"),
+                         {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}, "decision": "approve"})
+        denied = decision_output({"decision": "deny"}, "qoder")
+        self.assertEqual((denied["decision"], denied["hookSpecificOutput"]["permissionDecision"]), ("block", "deny"))
+        out = decision_output(answered, "gemini")
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("Which DB?: Postgres", out["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(feed.describe({"toolName": "bash", "toolArgs": '{"command": "ls -la"}'}), ("bash", "ls -la"))
+        home = tempfile.mkdtemp(prefix="cmux-gtk-agents-")
+        self.addCleanup(shutil.rmtree, home, True)
+        os.makedirs(os.path.join(home, ".gemini"))
+        with open(os.path.join(home, ".gemini", "settings.json"), "w") as f:
+            json.dump({"theme": "x", "hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "mine"}]}]}}, f)
+        with unittest.mock.patch.dict(os.environ, {"HOME": home}):
+            for name in ("gemini", "copilot"):
+                feed.set_agent_hook(name, True)
+                feed.set_agent_hook(name, True)  # twice: still one entry
+                self.assertTrue(feed.agent_hook_installed(name))
+            gemini = json.load(open(os.path.join(home, ".gemini", "settings.json")))
+            self.assertEqual([h["hooks"][0]["command"].split()[-3:] for h in gemini["hooks"]["PreToolUse"]],
+                             [["mine"], ["--source", "gemini", feed.MARKER]])
+            self.assertEqual(gemini["hooks"]["PreToolUse"][1]["hooks"][0]["timeout"], 120_000)
+            copilot = json.load(open(os.path.join(home, ".copilot", "hooks", "cmux-gtk.json")))
+            self.assertEqual((copilot["version"], len(copilot["hooks"]["preToolUse"]), copilot["hooks"]["preToolUse"][0]["timeoutSec"]), (1, 1, 120))
+            for name in ("gemini", "copilot"):
+                feed.set_agent_hook(name, False)
+                self.assertFalse(feed.agent_hook_installed(name))
+            self.assertEqual(json.load(open(os.path.join(home, ".gemini", "settings.json")))["hooks"]["PreToolUse"],
+                             [{"hooks": [{"type": "command", "command": "mine"}]}])
+            self.assertFalse(os.path.exists(os.path.join(home, ".copilot", "hooks", "cmux-gtk.json")))
+
+    def test_feed_hook_asks_only_when_the_first_reviewer_abstains(self):
+        import contextlib
+        import io
+        import json
+
+        from cmux_gtk import feed_hook
+        allow = {"systemMessage": "jury: approved", "hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {"behavior": "allow"}}}
+        cases = [([f"echo '{json.dumps(allow)}'"], allow),  # the reviewer decided: passed through unchanged
+                 (["echo '{\"systemMessage\": \"jury split 2x2\"}'"], {"systemMessage": "jury split 2x2"}),  # no Feed here: Claude asks
+                 (["exit 3"], None)]  # a failing reviewer decides nothing
+        old_env = {k: os.environ.pop(k, None) for k in ("CMUX_TUI_TERMINAL_ID",)}
+        self.addCleanup(lambda: os.environ.update({k: v for k, v in old_env.items() if v}))
+        for commands, expected in cases:
+            argv = [arg for command in commands for arg in ("--first", command)]
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), unittest.mock.patch("sys.stdin", io.TextIOWrapper(io.BytesIO(b'{"tool_name": "Bash"}'))):
+                feed_hook.main(argv)
+            self.assertEqual(json.loads(out.getvalue()) if out.getvalue().strip() else None, expected)
+
+    def test_dock_config(self):
+        import json
+
+        from cmux_gtk import dock
+        root = tempfile.mkdtemp(prefix="cmux-gtk-dock-")
+        self.addCleanup(shutil.rmtree, root, True)
+        os.makedirs(os.path.join(root, ".cmux"))
+        os.makedirs(os.path.join(root, "app", "src"))
+        with open(os.path.join(root, ".cmux", "dock.json"), "w") as f:
+            json.dump({"controls": [{"title": "Tests", "command": "pnpm test", "height": 300},
+                                    {"title": "Logs", "command": "tail -f x.log", "cwd": "app"},
+                                    {"type": "browser", "url": "http://localhost:3000"},
+                                    {"title": "no command"}, "junk"]}, f)
+        path, base, project = dock.find_config(os.path.join(root, "app", "src"))
+        self.assertEqual((base, project), (root, True))
+        controls = dock.read_controls(path, base)
+        self.assertEqual([(c["kind"], c["cwd"]) for c in controls], [("terminal", root), ("terminal", os.path.join(root, "app")), ("browser", root)])
+        layout = dock.stack_layout(controls)
+        self.assertEqual((layout["dir"], layout["ratio"]), ("down", 0.3333))  # 300 of 900: unsized controls take the average
+        self.assertEqual(layout["b"]["ratio"], 0.5)
+        self.assertEqual(dock.stack_layout(controls[:1]), {"type": "leaf", "cwd": root})
+
+    def test_dock_chromeless_browser_and_firefox_cookies(self):
+        import json
+        import sqlite3
+        import time
+
+        from cmux_gtk import browser, dock
+        root = tempfile.mkdtemp(prefix="cmux-gtk-ff-")
+        self.addCleanup(shutil.rmtree, root, True)
+        with open(os.path.join(root, "dock.json"), "w") as f:
+            json.dump({"controls": [{"type": "browser", "url": "http://localhost:3000", "chrome": False},
+                                    {"type": "browser", "url": "http://localhost:4000"}]}, f)
+        self.assertEqual([c["chrome"] for c in dock.read_controls(os.path.join(root, "dock.json"), root)], [False, True])
+        profile = os.path.join(root, ".mozilla", "firefox", "abc.default")
+        os.makedirs(profile)
+        db = sqlite3.connect(os.path.join(profile, "cookies.sqlite"))
+        db.execute("CREATE TABLE moz_cookies (host, name, value, path, expiry, isSecure, isHttpOnly, sameSite)")
+        now = time.time()
+        db.executemany("INSERT INTO moz_cookies VALUES (?,?,?,?,?,?,?,?)", [
+            (".example.com", "sid", "s", "/", int(now) + 3600, 1, 1, 1),  # seconds
+            ("app.test", "ms", "m", "", int((now + 7200) * 1000), 0, 0, 0),  # milliseconds (newer Firefox)
+            (".old.test", "gone", "x", "/", int(now) - 10, 0, 0, 0)])  # expired: left out
+        db.commit()
+        db.close()
+        with unittest.mock.patch.dict(os.environ, {"HOME": root}):
+            found, cookies = browser.firefox_cookies()
+        self.assertEqual(found, profile)
+        self.assertEqual([(c[0], c[1], c[3], c[5]) for c in cookies], [(".example.com", "sid", "/", True), ("app.test", "ms", "/", False)])
+        self.assertTrue(3500 < cookies[0][4] <= 3600 and 7100 < cookies[1][4] <= 7200)
+
+    def test_chromium_cookies_decrypt(self):
+        import hashlib
+        import sqlite3
+        import time
+
+        from cryptography.hazmat.primitives import hashes, padding
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
+        from cmux_gtk import browser
+
+        def encrypt(prefix, password, host, value):
+            key = PBKDF2HMAC(algorithm=hashes.SHA1(), length=16, salt=b"saltysalt", iterations=1).derive(password)  # noqa: S303  (Chromium's scheme)
+            padder = padding.PKCS7(128).padder()
+            data = padder.update(hashlib.sha256(host.encode()).digest() + value.encode()) + padder.finalize()
+            encryptor = Cipher(algorithms.AES(key), modes.CBC(b" " * 16)).encryptor()
+            return prefix + encryptor.update(data) + encryptor.finalize()
+        home = tempfile.mkdtemp(prefix="cmux-gtk-chrome-")
+        self.addCleanup(shutil.rmtree, home, True)
+        profile = os.path.join(home, ".config", "google-chrome", "Default")
+        os.makedirs(profile)
+        db = sqlite3.connect(os.path.join(profile, "Cookies"))
+        db.execute("CREATE TABLE meta (key, value)")
+        db.execute("INSERT INTO meta VALUES ('version', '24')")
+        db.execute("CREATE TABLE cookies (host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, samesite)")
+        later = int((time.time() + browser.CHROME_EPOCH + 3600) * 1_000_000)
+        db.executemany("INSERT INTO cookies VALUES (?,?,?,?,?,?,?,?,?)", [
+            (".a.test", "v10", "", encrypt(b"v10", b"peanuts", ".a.test", "plain-10"), "/", later, 1, 1, -1),
+            ("b.test", "v11", "", encrypt(b"v11", b"from-keyring", "b.test", "plain-11"), "/x", 0, 0, 0, 2),  # a session cookie
+            ("c.test", "moved", "", encrypt(b"v10", b"peanuts", "other.test", "x"), "/", later, 0, 0, 0),  # host hash differs: left out
+            ("d.test", "old", "", encrypt(b"v10", b"peanuts", "d.test", "x"), "/", 1, 0, 0, 0)])  # expired: left out
+        db.commit()
+        db.close()
+        with unittest.mock.patch.dict(os.environ, {"HOME": home}), unittest.mock.patch.object(browser, "safe_storage_key", return_value="from-keyring"):
+            self.assertEqual([name for name, _reader in browser.cookie_sources()], ["Chrome"])
+            found, cookies = browser.chromium_cookies("google-chrome", "chrome")
+        self.assertEqual(found, profile)
+        self.assertEqual([(c[0], c[1], c[2], c[3], c[5], c[7]) for c in cookies],
+                         [(".a.test", "v10", "plain-10", "/", True, 1), ("b.test", "v11", "plain-11", "/x", False, 2)])
+        self.assertTrue(3500 < cookies[0][4] <= 3600 and cookies[1][4] == -1)
+        with unittest.mock.patch.dict(os.environ, {"HOME": home}), unittest.mock.patch.object(browser, "safe_storage_key", return_value=None), \
+                self.assertRaises(ValueError):  # v11 values without the keyring password: say so instead of importing garbage
+            browser.chromium_cookies("google-chrome", "chrome")
+
+    def test_cmux_json_actions_and_group_config(self):
+        import json
+
+        from cmux_gtk import palette
+        root = tempfile.mkdtemp(prefix="cmux-gtk-groups-")
+        self.addCleanup(shutil.rmtree, root, True)
+        config, project = os.path.join(root, "config"), os.path.join(root, "src", "app")
+        os.makedirs(os.path.join(config, "cmux"))
+        os.makedirs(os.path.join(project, "pkg"))
+        with open(os.path.join(config, "cmux", "cmux.json"), "w") as f:
+            json.dump({"actions": {"lint": {"type": "command", "title": "Lint", "command": "npm run lint"},
+                                   "claude": {"type": "agent", "agent": "claude", "args": "--resume"},
+                                   "wt": {"type": "workspaceCommand", "commandName": "worktree", "palette": False},
+                                   "bad": {"type": "setting"}},
+                       "workspaceGroups": {"newWorkspacePlacement": "end", "byCwd": {
+                           os.path.join(root, "src"): {"color": "#7A4FD8", "contextMenu": ["lint", "-", {"action": "claude", "title": "Ask Claude"}, "missing", "newWorkspace", "-"]},
+                           os.path.join(root, "src", "a*"): {"newWorkspacePlacement": "top"}}}}, f)
+        with open(os.path.join(project, "cmux.json"), "w") as f:  # a project file overrides the personal one, and is not trusted
+            json.dump({"actions": {"lint": {"type": "command", "command": "make lint"}}}, f)
+        with unittest.mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": config}), unittest.mock.patch.object(palette.GLib, "get_user_config_dir", return_value=config):
+            actions = palette.custom_actions(os.path.join(project, "pkg"))
+            self.assertEqual(sorted(actions), ["claude", "lint", "wt"])
+            self.assertEqual((actions["lint"]["run"], actions["lint"]["personal"]), ("make lint", False))
+            self.assertEqual((actions["claude"]["run"], actions["claude"]["kind"], actions["claude"]["personal"]), ("claude --resume", "agent", True))
+            self.assertFalse(actions["wt"]["palette"])
+            group = palette.group_config(project)  # the glob (longer) wins over the prefix for placement; it sets no color
+            self.assertEqual((group["placement"], group["color"], group["menu"]), ("top", None, []))
+            group = palette.group_config(os.path.join(root, "src", "lib"))
+            self.assertEqual((group["placement"], group["color"]), ("end", "#7A4FD8"))
+            self.assertEqual([i and (i["title"], i["run"]) for i in group["menu"]],
+                             [("Lint", "npm run lint"), None, ("Ask Claude", "claude --resume"), ("New Workspace", "newWorkspace")])
+            self.assertEqual(palette.group_config("/elsewhere")["placement"], "end")
+            self.assertEqual(palette.group_config(None), {"color": None, "menu": [], "placement": "end"})
+
+    def test_agent_done_is_an_unseen_finished_turn(self):
+        from types import SimpleNamespace
+
+        from cmux_gtk.window import Window
+        win = SimpleNamespace(agents={1: "idle", 2: "idle", 3: "done", 4: "working"})
+        marked = {"notification": {"unread": True}}
+        self.assertEqual(Window.agent_status(win, {"surface": 1, **marked}), "done")
+        self.assertIsNone(Window.agent_status(win, {"surface": 2}))  # idle and already seen
+        self.assertIsNone(Window.agent_status(win, {"surface": 3, **marked}))  # roster done: the session ended
+        self.assertEqual(Window.agent_status(win, {"surface": 4}), "working")
+
+    def test_palette_ranking(self):
+        from cmux_gtk.palette import score
+        self.assertIsNone(score("zzz", "Split Right"))
+        self.assertGreater(score("split", "Split Right"), score("spr", "Split Right"))
+        self.assertGreater(score("spr", "Split Right"), score("spr", "Show Previous Result Window"))
+
+    def test_split_tree_helpers(self):
+        from cmux_gtk.window import ancestors, layout_shape, leaves
+        tree = {"type": "split", "split": 1, "dir": "right", "ratio": 0.5,
+                "a": {"type": "split", "split": 2, "dir": "down", "ratio": 0.3,
+                      "a": {"type": "leaf", "pane": 3}, "b": {"type": "leaf", "pane": 4}},
+                "b": {"type": "stack", "panes": [5, 6], "expanded": 6}}
+        self.assertEqual(leaves(tree), [3, 4, 6])
+        self.assertEqual([n["split"] for n in ancestors(tree, 4)], [1, 2])
+        self.assertIsNone(ancestors(tree, 9))
+        moved = {**tree, "ratio": 0.7}
+        self.assertEqual(layout_shape(tree), layout_shape(moved))  # a divider drag must not rebuild the panes
+
+    def test_ghostty_theme_precedence(self):
+        from cmux_gtk import theme
+        home = tempfile.mkdtemp(prefix="cmux-gtk-theme-")
+        self.addCleanup(shutil.rmtree, home, True)
+        os.makedirs(os.path.join(home, "ghostty/themes"))
+        files = {"ghostty/config": "theme = light:Day,dark:Night\nfont-family = Iosevka\nfont-family = Noto\nbackground = 101010\n",
+                 "ghostty/config.ghostty": "palette = 2=#00ff00\n",  # palette only in the newer file name used to crash startup
+                 "ghostty/themes/Night": "background = #000000\nforeground = #eeeeee\npalette = 1=#ff0000\n",
+                 "ghostty/themes/Day": "foreground = #111111\n"}
+        for name, text in files.items():
+            with open(os.path.join(home, name), "w") as f:
+                f.write(text)
+        old = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_CONFIG_HOME"] = home
+        try:
+            dark = theme.load(dark=True)
+            self.assertEqual((dark["foreground"], dark["background"], dark["palette"][1]), ("#eeeeee", "101010", "#ff0000"))
+            self.assertEqual(dark["palette"][2], "#00ff00")
+            self.assertEqual(dark["font-family"], "Iosevka")
+            self.assertEqual(theme.load(dark=False)["foreground"], "#111111")
+            self.assertEqual(theme.load("Night")["background"], "#000000")  # a theme picked in Settings wins
+            self.assertTrue(theme.is_dark(dark))
+        finally:
+            if old is None:
+                os.environ.pop("XDG_CONFIG_HOME")
+            else:
+                os.environ["XDG_CONFIG_HOME"] = old
+
+
+if __name__ == "__main__":
+    unittest.main()
