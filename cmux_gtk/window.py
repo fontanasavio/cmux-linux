@@ -183,7 +183,23 @@ class Window(Adw.ApplicationWindow):
         self.right.append(self.right_stack)
         # Tasks is its own panel, opened by the button beside the bell, without the Dock/Feed/Files/Find tabs.
         tasks_header = Gtk.Box(spacing=6, css_classes=["right-header"])
-        tasks_header.append(Gtk.Label(label="Tasks", xalign=0, hexpand=True, margin_start=6, css_classes=["heading"]))
+        tasks_header.append(Gtk.Label(label="Tasks", xalign=0, margin_start=6, css_classes=["heading"]))
+        # Keyboard focus stays in the terminal after a click on these, as on the header buttons beside the bell.
+        self.tasks_pin = Gtk.ToggleButton(icon_name="view-pin-symbolic", active=bool(self.settings.get("tasks_pinned")),
+                                          focus_on_click=False, css_classes=["flat", "circular", "tasks-pin"])
+        self.tasks_pin.connect("toggled", self.on_tasks_pin)
+        tasks_header.append(self.tasks_pin)
+        tasks_header.append(Gtk.Box(hexpand=True))
+        as_columns = Gtk.ToggleButton(icon_name="view-grid-symbolic", tooltip_text="Columns", focus_on_click=False,
+                                      active=self.settings.get("tasks_view") != "list")
+        as_list = Gtk.ToggleButton(icon_name="view-list-symbolic", tooltip_text="List", focus_on_click=False, group=as_columns,
+                                   active=self.settings.get("tasks_view") == "list")
+        as_list.connect("toggled", lambda b: self.set_tasks_view("list" if b.get_active() else "columns"))
+        views = Gtk.Box(css_classes=["linked"])
+        views.append(as_columns)
+        views.append(as_list)
+        tasks_header.append(views)
+        self.tasks_pin.set_tooltip_text("Unlock the Tasks panel width" if self.tasks_pin.get_active() else "Lock the Tasks panel width")
         hide_tasks = Gtk.Button(icon_name="window-close-symbolic", tooltip_text="Hide Tasks", css_classes=["flat", "circular"])
         hide_tasks.connect("clicked", lambda _b: self.show_right(None))
         tasks_header.append(hide_tasks)
@@ -622,7 +638,32 @@ class Window(Adw.ApplicationWindow):
             return None
         return "kanban" if self.tasks_box.get_visible() else self.right_stack.get_visible_child_name()
 
+    def on_tasks_pin(self, button):
+        pinned = button.get_active()
+        button.set_tooltip_text("Unlock the Tasks panel width" if pinned else "Lock the Tasks panel width")
+        if pinned != bool(self.settings.get("tasks_pinned")):
+            self.settings["tasks_pinned"] = pinned
+            self.settings.save()
+        self.apply_right_lock()
+
+    def set_tasks_view(self, view):
+        if self.settings.get("tasks_view") != view:
+            self.settings["tasks_view"] = view
+            self.settings.save()
+            self.kanban_panel.refresh(force=True)
+
+    def right_locked(self):
+        return bool(self.settings.get("tasks_pinned")) and self.right_mode() == "kanban"
+
+    def apply_right_lock(self):
+        """A pinned Tasks panel keeps its width: the divider stops taking the pointer and the keyboard."""
+        handle = self.right_split.get_start_child().get_next_sibling()  # the Paned's own handle sits between its children
+        locked = self.right_locked()
+        handle.set_can_target(not locked)
+        handle.set_focusable(not locked)
+
     def on_right_mode(self):
+        self.apply_right_lock()
         if self.right.get_visible() and self.tree:
             mode = self.right_mode()
             if mode == "dock":
@@ -697,7 +738,7 @@ class Window(Adw.ApplicationWindow):
 
     def on_right_resized(self, paned, _pspec):
         width = paned.get_width() - paned.get_position()
-        if self.right.get_visible() and 200 <= width != self.settings.get("right_width"):
+        if self.right.get_visible() and not self.right_locked() and 200 <= width != self.settings.get("right_width"):
             self.settings["right_width"] = width
             if getattr(self, "right_timer", None):
                 GLib.source_remove(self.right_timer)

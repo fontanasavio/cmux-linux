@@ -21,6 +21,8 @@ SETTINGS_DEFAULTS = {
     "shortcuts": {},  # action name -> list of GTK accelerators, overriding actions.ACTIONS
     "sidebar_width": 260,
     "right_width": 420,
+    "tasks_pinned": False,  # the Tasks panel keeps its width: its divider cannot be dragged
+    "tasks_view": "columns",  # or "list"
     "trusted_docks": {},  # project dock.json path -> sha256 of the content the person trusted
     "windows": [],  # sessions open at quit, reopened at launch
 }
