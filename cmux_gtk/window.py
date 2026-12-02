@@ -17,6 +17,7 @@ from .conn import PROTOCOL, Conn, active, current_tab, focused_tab, main_screen,
 from .dock import DockPanel
 from .feed import FeedPanel
 from .files import FilesPanel
+from .kanban import KanbanPanel
 from .metadata import Metadata, git_info
 from .notifications import NotificationCenter, NotificationsPopover
 from .palette import BUILTINS, CommandPalette, custom_actions, custom_commands, group_config, user_config
@@ -27,6 +28,7 @@ from .settings import SettingsDialog, accel_label
 from .sidebar import COLORS, WorkspaceRow, short_path
 from .store import state_file
 from .terminal import Term
+from .views import ViewsBar
 
 DEFAULT_NAME = re.compile(r"^(workspace-)?\d+$")
 TREE_EVENTS = ("tree-changed", "layout-changed", "surface-exited", "empty")
@@ -99,7 +101,12 @@ class Window(Adw.ApplicationWindow):
     def build(self):
         self.sidebar = Gtk.ListBox(css_classes=["navigation-sidebar", "cmux-sidebar"], selection_mode=Gtk.SelectionMode.MULTIPLE)
         self.sidebar.connect("row-activated", self.on_workspace_clicked)
-        side = Adw.ToolbarView(content=Gtk.ScrolledWindow(child=self.sidebar, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER))
+        # The standard workspace list, or a custom view (views.py) picked in the tabs above it.
+        side_stack = Gtk.Stack(vexpand=True)
+        side_stack.add_named(Gtk.ScrolledWindow(child=self.sidebar, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER), "workspaces")
+        self.views_bar = ViewsBar(self, side_stack)
+        self.views_bar.append(side_stack)
+        side = Adw.ToolbarView(content=self.views_bar)
         side_header = Adw.HeaderBar(show_title=False, show_end_title_buttons=False)
         side_header.pack_start(icon_button("sidebar-show-symbolic", "Toggle Sidebar", "win.toggle-sidebar"))
         self.bell = Gtk.MenuButton(icon_name="preferences-system-notifications-symbolic", tooltip_text="Notifications",
@@ -109,6 +116,7 @@ class Window(Adw.ApplicationWindow):
         bell = Gtk.Overlay(child=self.bell)
         bell.add_overlay(self.bell_badge)
         side_header.pack_start(bell)
+        side_header.pack_start(icon_button("checkbox-checked-symbolic", "Tasks", "win.show-tasks"))
         side_header.pack_start(icon_button("list-add-symbolic", "New Workspace", "win.new-workspace"))
         side_header.pack_start(icon_button("go-previous-symbolic", "Back", "win.back"))
         side_header.pack_start(icon_button("go-next-symbolic", "Forward", "win.forward"))
@@ -162,6 +170,7 @@ class Window(Adw.ApplicationWindow):
         self.right_stack.add_titled(self.feed_panel, "feed", "Feed")
         self.files_panel = FilesPanel(self)
         self.right_stack.add_titled(self.files_panel, "files", "Files")
+        self.kanban_panel = KanbanPanel(self)
         self.right_stack.add_titled(self.search, "find", "Find")
         self.right_stack.connect("notify::visible-child-name", lambda *_: self.on_right_mode())
         right_header = Gtk.Box(spacing=6, css_classes=["right-header"])
@@ -172,6 +181,17 @@ class Window(Adw.ApplicationWindow):
         self.right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, visible=False, css_classes=["right-sidebar"])
         self.right.append(right_header)
         self.right.append(self.right_stack)
+        # Tasks is its own panel, opened by the button beside the bell, without the Dock/Feed/Files/Find tabs.
+        tasks_header = Gtk.Box(spacing=6, css_classes=["right-header"])
+        tasks_header.append(Gtk.Label(label="Tasks", xalign=0, hexpand=True, margin_start=6, css_classes=["heading"]))
+        hide_tasks = Gtk.Button(icon_name="window-close-symbolic", tooltip_text="Hide Tasks", css_classes=["flat", "circular"])
+        hide_tasks.connect("clicked", lambda _b: self.show_right(None))
+        tasks_header.append(hide_tasks)
+        self.tasks_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, vexpand=True, visible=False)
+        self.tasks_box.append(tasks_header)
+        self.tasks_box.append(self.kanban_panel)
+        self.right.append(self.tasks_box)
+        self.right_tabs = (right_header, self.right_stack)
         self.right.set_size_request(280, -1)
         self.right_split = Gtk.Paned(start_child=self.toasts, end_child=self.right, resize_end_child=False,
                                      shrink_end_child=False, shrink_start_child=False)
@@ -389,7 +409,7 @@ class Window(Adw.ApplicationWindow):
             return
         self.render_sidebar()
         self.render_content()
-        if self.right.get_visible() and self.right_stack.get_visible_child_name() in ("feed", "files"):
+        if self.right_mode() in ("feed", "files", "kanban"):
             self.on_right_mode()
 
     def render_sidebar(self):
@@ -418,6 +438,7 @@ class Window(Adw.ApplicationWindow):
                 self.sidebar.select_row(row)
         ws = active(workspaces)
         self.update_title(ws)
+        self.views_bar.refresh()  # a custom view follows the same data as the cards
 
     def keep_order(self, workspaces):
         """Move one misplaced workspace per tree update until the server order matches pins and groups."""
@@ -479,7 +500,7 @@ class Window(Adw.ApplicationWindow):
             self.mark_seen(target.surface)
 
     def render_dock(self, ws):
-        if not self.right.get_visible() or self.right_stack.get_visible_child_name() != "dock":
+        if self.right_mode() != "dock":
             return
         screen = self.dock_panel.render(ws)
         if screen is None:
@@ -580,18 +601,38 @@ class Window(Adw.ApplicationWindow):
             return
         self.right.set_visible(True)
         self.right_split.set_position(max(self.right_split.get_width() - self.settings.get("right_width", 420), 200))
-        self.right_stack.set_visible_child_name(mode)
+        self.tasks_box.set_visible(mode == "kanban")
+        for widget in self.right_tabs:
+            widget.set_visible(mode != "kanban")
+        if mode != "kanban":
+            self.right_stack.set_visible_child_name(mode)
         self.on_right_mode()
+
+    def right_mode(self):
+        """What the right sidebar shows: None when hidden, "kanban" for the Tasks panel, else the tab's name."""
+        if not self.right.get_visible():
+            return None
+        return "kanban" if self.tasks_box.get_visible() else self.right_stack.get_visible_child_name()
 
     def on_right_mode(self):
         if self.right.get_visible() and self.tree:
-            mode = self.right_stack.get_visible_child_name()
+            mode = self.right_mode()
             if mode == "dock":
                 self.render_dock(self.active_ws())
             elif mode == "feed":
                 self.feed_panel.refresh()
             elif mode == "files":
                 self.files_panel.start(self.project_root())
+            elif mode == "kanban":
+                self.kanban_panel.refresh()
+
+    def views_changed(self):
+        """Sidebar views or tasks changed (here or in another window): redraw what shows them."""
+        if self.closed:
+            return
+        self.views_bar.refresh()
+        if self.right_mode() == "kanban":
+            self.kanban_panel.refresh()
 
     def on_feed_changed(self):
         feed = self.app.feed
@@ -599,7 +640,7 @@ class Window(Adw.ApplicationWindow):
         page = self.right_stack.get_page(self.feed_panel)
         page.set_title(f"Feed {pending}" if pending else "Feed")
         page.set_needs_attention(bool(pending))
-        if self.right.get_visible() and self.right_stack.get_visible_child_name() == "feed":
+        if self.right_mode() == "feed":
             self.feed_panel.refresh()
 
     def project_root(self):
@@ -611,6 +652,11 @@ class Window(Adw.ApplicationWindow):
 
     def act_show_files(self):
         self.show_right("files")
+
+    def act_show_tasks(self):
+        """The Tasks button beside the bell toggles the board, like the bell toggles its popover."""
+        showing = self.right_mode() == "kanban"
+        self.show_right(None if showing else "kanban")
 
     def act_show_feed(self):
         self.show_right("feed")
@@ -1438,7 +1484,7 @@ class Window(Adw.ApplicationWindow):
     # Find in directory ----------------------------------------------------
 
     def act_find_in_directory(self):
-        find_open = self.right.get_visible() and self.right_stack.get_visible_child_name() == "find"
+        find_open = self.right_mode() == "find"
         self.show_search(not find_open)
 
     def show_search(self, on):
