@@ -8,6 +8,7 @@ import uuid
 from gi.repository import Adw, Gdk, GLib, GObject, Gtk, Pango
 
 from .conn import ws_key
+from .g2 import G2Bin, rgba
 from .sidebar import COLORS, stripe_class
 
 COLUMNS = [("todo", "To do"), ("doing", "In progress"), ("done", "Done")]
@@ -20,6 +21,7 @@ PRIORITY_IDS = [p for p, _, _ in PRIORITIES]
 TAGS = [("feature", "Feature", "Teal"), ("bug", "Bug", "Pink"), ("idea", "Idea", "Purple"), ("doubt", "Doubt", "Gray"),
         ("waiting", "Waiting", "Amber")]
 TAG_IDS = [t for t, _, _ in TAGS]
+ACCENT_RING, WAITING_RING = rgba("rgba(74, 163, 255, 0.6)"), rgba("#ffb224")  # style.css accent and Waiting amber
 
 
 def tasks(info):
@@ -152,7 +154,7 @@ class KanbanPanel(Gtk.Box):
     def changed(self):
         self.win.save_state()
         self.refresh(force=True)
-        self.win.views_changed()
+        self.win.tasks_changed()
 
     def refresh(self, force=False):
         ws = self.win.active_ws()
@@ -194,11 +196,12 @@ class KanbanPanel(Gtk.Box):
             drop = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE)
             drop.connect("drop", self.on_drop, cards, col)
             box.add_controller(drop)
-            self.columns.append(box)
+            # G2 corners; the drop highlight is a border on the same outline
+            self.columns.append(G2Bin(box, 10, lambda box=box: (ACCENT_RING, 2, None)
+                                      if box.get_state_flags() & Gtk.StateFlags.DROP_ACTIVE else None))
 
     def card(self, task, index, count):
         card = Gtk.Box(spacing=2, css_classes=["card", "kanban-card"] + (["waiting"] if "waiting" in task.get("tags", []) else []))
-        card.task_id, card.task_title = task["id"], task["title"]
         level = next((p for p in PRIORITIES if p[0] == task.get("priority")), None)
         if level:  # the workspace-style color stripe on the card's left edge
             card.append(Gtk.Box(width_request=4, css_classes=["kanban-stripe", stripe_class(COLORS[level[2]])]))
@@ -251,7 +254,17 @@ class KanbanPanel(Gtk.Box):
                                                           card.add_css_class("dragging")))
         source.connect("drag-end", lambda *_: card.remove_css_class("dragging"))
         card.add_controller(source)
-        return card
+        waiting = "waiting" in task.get("tags", [])
+
+        def border():
+            if waiting:
+                return WAITING_RING, 1, [4, 3]
+            line = card.get_color()  # a hairline in the text color, as Adwaita's card shadow edge
+            line.alpha = 0.14
+            return line, 1, None
+        frame = G2Bin(card, 12, border)
+        frame.task_id, frame.task_title = task["id"], task["title"]
+        return frame
 
     def describe(self, task):
         """Plain-text description in a multi-line dialog, like the workspace description."""
