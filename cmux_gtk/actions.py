@@ -17,6 +17,7 @@ ACTIONS = [
     ("show-dock", "Show Dock", []),
     ("show-feed", "Show Feed", []),
     ("show-files", "Show Files", []),
+    ("show-tasks", "Show Tasks", []),
     ("reload-dock-config", "Reload Dock Config", []),
     ("toggle-pin", "Pin or Unpin Workspace", []),
     ("new-group", "New Workspace Group", []),
