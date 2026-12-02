@@ -21,7 +21,7 @@ class Term(Vte.Terminal):
         super().__init__(hexpand=True, vexpand=True, allow_hyperlink=True, audible_bell=False,
                          scrollback_lines=win.settings["scrollback"], context_menu_model=win.terminal_menu)
         self.win, self.surface, self.pane, self.size = win, surface, None, None
-        self.user_input, self.find_text, self.scale, self.closing, self.conn = False, None, 1.0, False, DEAD
+        self.user_input, self.find_text, self.scale, self.closing, self.gone, self.conn = False, None, 1.0, False, False, DEAD
         self.connect("commit", self.on_commit)
         events = Gtk.EventControllerLegacy(propagation_phase=Gtk.PropagationPhase.CAPTURE)
         events.connect("event", self.on_input_event)
@@ -146,14 +146,29 @@ class Term(Vte.Terminal):
             self.replay(ev["cols"], ev["rows"], ev["replay"])
         elif kind == "colors-changed":
             self.apply_colors(ev)
-        elif kind == "detached":
-            self.feed(b"\r\n\x1b[2m[detached]\x1b[0m\r\n")
+        elif kind == "detached" and ev.get("surface") in (None, self.surface):
+            # spec/events.md: an absent or unknown reason is `network`, and the client reconnects. A stream that fell
+            # behind ends with `detached` alone (the `overflow` that follows never arrives), so this is the only signal.
+            if ev.get("reason") in ("disconnected-by", "host-shutdown"):
+                self.feed(b"\r\n\x1b[2m[detached]\x1b[0m\r\n")
+            elif ev.get("scope") == "view":
+                self.conn.call("reattach-view", surface=self.surface)
+            else:
+                self.reattach()
         elif kind == "overflow" and ev.get("surface") in (None, self.surface):
-            # The server dropped this stream because it fell behind; the spec says reattach.
-            self.closing = True
-            self.conn.close()
-            self.closing = False
+            self.reattach()  # the server dropped this stream because it fell behind; the spec says reattach
+
+    def reattach(self):
+        self.closing = True
+        self.conn.close()
+        self.closing = False
+        # shortcut: fixed 200 ms retry; if a surface keeps overflowing this loops, add backoff then.
+        GLib.timeout_add(200, self._reattach_now)
+
+    def _reattach_now(self):
+        if not self.gone:
             self.attach()
+        return GLib.SOURCE_REMOVE
 
     def replay(self, cols, rows, data):
         # A replay only fits the grid it was captured at. Fed into a VTE of another size (one not yet on screen is
@@ -211,5 +226,5 @@ class Term(Vte.Terminal):
         self.feed(b"\x1b[3J")  # erase the local scrollback too; reset() would also drop the mirrored modes
 
     def close(self):
-        self.closing = True
+        self.closing = self.gone = True
         self.conn.close()

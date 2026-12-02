@@ -54,9 +54,11 @@ class TabButton(Gtk.Box):
         self.icon.add_named(Gtk.Image(icon_name="dialog-warning-symbolic", css_classes=["agent-blocked"]), "blocked")
         self.label = Gtk.Label(ellipsize=Pango.EllipsizeMode.END, max_width_chars=24, single_line_mode=True)
         self.dot = Gtk.Label(label="●", css_classes=["unread-dot"], tooltip_text="Unread notification", visible=False)
-        close = Gtk.Button(icon_name="window-close-symbolic", css_classes=["flat", "circular", "tab-close"], tooltip_text="Close Tab")
-        close.connect("clicked", lambda _b: win.close_surface(surface))
-        for widget in (self.icon, self.label, self.dot, close):
+        self.close = Gtk.Button(icon_name="window-close-symbolic", css_classes=["flat", "circular", "tab-close"], tooltip_text="Close Tab")
+        self.close.connect("clicked", lambda _b: win.close_surface(surface))
+        self.pin = Gtk.Image(icon_name="view-pin-symbolic", tooltip_text="Pinned: not closed by Close Tab", visible=False,
+                             css_classes=["dim-label"])
+        for widget in (self.icon, self.label, self.dot, self.pin, self.close):
             self.append(widget)
         click = Gtk.GestureClick(button=0)
         click.connect("pressed", self.on_pressed)
@@ -74,6 +76,9 @@ class TabButton(Gtk.Box):
         state = self.win.agent_status(tab)
         self.icon.set_visible_child_name(state if state in ("working", "blocked") else "browser" if tab["kind"] == "browser" else "pty")
         self.dot.set_visible(unread(tab))
+        pinned = self.win.tab_pinned(tab)
+        self.pin.set_visible(pinned)
+        self.close.set_visible(not pinned)
         (self.add_css_class if current else self.remove_css_class)("active")
 
     def on_pressed(self, gesture, n_press, x, y):

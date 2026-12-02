@@ -76,11 +76,18 @@ single-instance identity.
   `+` for a new workspace in the group; Ctrl+Shift+N inside a group adds after the current one.
 - Panes with tab bars: new terminal, new browser, split right/down (a pane with several tabs moves the shown tab into
   the split); drag tabs between panes; double-click to rename, middle-click to close. Drag dividers to resize.
+  New terminals and splits open in the folder the workspace started in (the first directory one of its terminals
+  reported); the card's Open New Terminals in the Current Folder moves that folder.
+- Pin Tab (tab right-click menu): the tab shows a pin instead of its close button, Close Tab, middle-click, Close Other
+  Tabs and Close Workspace leave it alone, and the server's idle-close policy for its terminal is cleared.
+  A terminal whose attach stream the server drops (`detached` without a reason, as when a fast program like Codex
+  outruns it) reattaches by itself instead of stopping at `[detached]`.
 - Session restore, as on the Mac: every 8 seconds each workspace's splits, tabs, tab names, working directories,
   browser URLs and last 4000 lines of terminal text are saved. After a reboot the workspaces come back with fresh
   shells in the same places, each showing its earlier text. Running programs do not come back.
 - Notifications: blue ring on panes and dot on tabs that need attention, bell popover, jump to latest unread, desktop
-  notifications and a sound while in the background; Ctrl+Super+U puts the current one back as oldest unread and
+  pop-ups while in the background and a sound, set apart in Settings (sound only: turn the pop-ups off; agent
+  permission requests follow the same switches); Ctrl+Super+U puts the current one back as oldest unread and
   jumps to the next.
 - Browser tabs with address bar, back/forward/reload, developer tools and find; Ctrl+click a link in a terminal.
   Downloads go to the Downloads folder. Import Logins from Another Browser copies the cookies of Firefox, Chrome,
@@ -101,9 +108,15 @@ single-instance identity.
   - Find: text search of the focused terminal's repository (ripgrep, else git grep or grep); a result opens at its
     line in `$VISUAL`/`$EDITOR`.
   - Tasks (the ☑ button beside the bell, or Show Tasks in the palette; the button toggles it), its own panel without the other tabs: the current workspace's board with To do, In progress and Done side by side. `+` adds a task
-    to a column; drag a card to another column or place, or use its ⋮ menu (Edit, Move to…, Priority: Urgent/High/Medium/Low in the workspace red/orange/yellow/blue, Tag: Feature/Bug/Idea in teal/pink/purple, Move Up/Down, Delete),
+    to a column; drag a card to another column or place, or use its ⋮ menu (Edit, Description… (plain text, shown under the title), Move to…, Priority: Urgent/High/Medium/Low in the workspace red/orange/yellow/blue, Tag: Feature/Bug/Idea/Doubt in teal/pink/purple/gray, and Waiting (on someone's answer) as an amber outline with a dashed card, Move Up/Down, Delete),
     which also works from the keyboard. Tasks are kept in this window's session state under the workspace's durable
     key, separate from its status and checklist, and stay local: nothing is synced.
+    `cmux-gtk tasks` reads and changes the board from a terminal or an agent (Codex, Claude Code), and the open window
+    follows the change at once, by watching the session state file. Inside a cmux terminal it acts on that terminal's
+    workspace; elsewhere pass `-w <name|ws_id|key>` (and `--session`). `list [--json] [--column C]`,
+    `add TITLE [--column C] [--priority P] [--tags a,b] [--description T]` (prints the id), `update ID [--title]
+    [--column] [--priority none|urgent|high|medium|low] [--tags a,b|""] [--description]`, `move ID COLUMN`, `delete ID`;
+    an id may be a unique prefix. Columns: todo, doing, done. Tags: feature, bug, idea, doubt, waiting.
 - Sidebar views: tabs above the left sidebar. Workspaces is the standard list; `+` adds a named view and its ⋮ menu
   edits, renames, moves left or right, or deletes it. The selected view and the order are kept across restarts, and
   switching views never creates, closes or renames a workspace. Edit View… composes a view from these blocks, shown
