@@ -5,7 +5,7 @@ beside the workspace's status and checklist, which this board leaves alone. List
 """
 import uuid
 
-from gi.repository import Gdk, GLib, GObject, Gtk, Pango
+from gi.repository import Adw, Gdk, GLib, GObject, Gtk, Pango
 
 from .conn import ws_key
 from .sidebar import COLORS, stripe_class
@@ -16,7 +16,9 @@ COLUMN_IDS = [c for c, _ in COLUMNS]
 PRIORITIES = [("urgent", "Urgent", "Red"), ("high", "High", "Orange"), ("medium", "Medium", "Yellow"), ("low", "Low", "Blue")]
 PRIORITY_IDS = [p for p, _, _ in PRIORITIES]
 # Kind of work, any number per task, in workspace presets the priorities do not use.
-TAGS = [("feature", "Feature", "Teal"), ("bug", "Bug", "Pink"), ("idea", "Idea", "Purple")]
+# Waiting (on someone else's answer) is drawn apart from the colored tags: an outlined chip and a dashed card.
+TAGS = [("feature", "Feature", "Teal"), ("bug", "Bug", "Pink"), ("idea", "Idea", "Purple"), ("doubt", "Doubt", "Gray"),
+        ("waiting", "Waiting", "Amber")]
 TAG_IDS = [t for t, _, _ in TAGS]
 
 
@@ -38,6 +40,8 @@ def tasks(info):
                 t["tags"] = known
             if not known:
                 del t["tags"]
+        if "description" in t and not (isinstance(t["description"], str) and t["description"].strip()):
+            del t["description"]  # empty or not text from a hand edit
     return clean
 
 
@@ -63,6 +67,18 @@ def edit(info, task_id, title):
     if task is None or not title:
         return False
     task["title"] = title
+    return True
+
+
+def set_description(info, task_id, text):
+    """Set the task's plain-text description; blank text clears it."""
+    task = find(info, task_id)
+    if task is None or not isinstance(text, str):
+        return False
+    if text.strip():
+        task["description"] = text.strip()
+    else:
+        task.pop("description", None)
     return True
 
 
@@ -181,7 +197,7 @@ class KanbanPanel(Gtk.Box):
             self.columns.append(box)
 
     def card(self, task, index, count):
-        card = Gtk.Box(spacing=2, css_classes=["card", "kanban-card"])
+        card = Gtk.Box(spacing=2, css_classes=["card", "kanban-card"] + (["waiting"] if "waiting" in task.get("tags", []) else []))
         card.task_id, card.task_title = task["id"], task["title"]
         level = next((p for p in PRIORITIES if p[0] == task.get("priority")), None)
         if level:  # the workspace-style color stripe on the card's left edge
@@ -197,11 +213,15 @@ class KanbanPanel(Gtk.Box):
                 row.append(chip)
             text.append(row)
         text.append(Gtk.Label(label=task["title"], xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR))
+        if task.get("description"):
+            text.append(Gtk.Label(label=task["description"], xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                                  lines=4, ellipsize=Pango.EllipsizeMode.END, css_classes=["dim-label", "caption"]))
         card.append(text)
         menu = Gtk.MenuButton(icon_name="view-more-symbolic", tooltip_text="Task Actions", valign=Gtk.Align.START, css_classes=["flat"])
         menu.update_property([Gtk.AccessibleProperty.LABEL], [f"Actions for {task['title']}"])
         info, ident = self.info, task["id"]
-        entries = [("Edit…", lambda: self.win.prompt(card, task["title"], "Task", lambda text: edit(info(), ident, text) and self.changed()))]
+        entries = [("Edit…", lambda: self.win.prompt(card, task["title"], "Task", lambda text: edit(info(), ident, text) and self.changed())),
+                   ("Description…", lambda: self.describe(task))]
         entries += [(f"Move to {label}", lambda c=c: move(info(), ident, c) and self.changed()) for c, label in COLUMNS if c != task["column"]]
         entries += [(f"Priority: {label}", lambda p=p: set_priority(info(), ident, p) and self.changed())
                     for p, label, _ in PRIORITIES if p != task.get("priority")]
@@ -232,6 +252,25 @@ class KanbanPanel(Gtk.Box):
         source.connect("drag-end", lambda *_: card.remove_css_class("dragging"))
         card.add_controller(source)
         return card
+
+    def describe(self, task):
+        """Plain-text description in a multi-line dialog, like the workspace description."""
+        view = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False,
+                            top_margin=8, bottom_margin=8, left_margin=8, right_margin=8)
+        view.get_buffer().set_text(task.get("description") or "")
+        dialog = Adw.AlertDialog(heading="Task Description", body=task["title"],
+                                 extra_child=Gtk.ScrolledWindow(child=view, min_content_height=100, css_classes=["card"]))
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("save", "Save")
+        dialog.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
+
+        def done(_dialog, response):
+            buf = view.get_buffer()
+            text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+            if response == "save" and set_description(self.info(), task["id"], text):
+                self.changed()
+        dialog.connect("response", done)
+        dialog.present(self.win)
 
     def on_drop(self, _target, value, _x, y, cards, col):
         """Dropped on a column: the task takes that column's status and goes before the card under the pointer."""

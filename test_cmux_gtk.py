@@ -3,6 +3,7 @@
 Run: CMUX_TUI_BIN=.build/cmux/cmux-tui/target/release/cmux-tui python3 -m unittest test_cmux_gtk
 """
 import base64
+import json
 import os
 import shutil
 import subprocess
@@ -685,6 +686,169 @@ class HelperTest(unittest.TestCase):
                 os.environ["XDG_CONFIG_HOME"] = old
 
 
+class WorkspaceCardsTest(unittest.TestCase):
+    """The CMUX board's cards: root folder, pinned tabs, sound-only notifications, the Waiting tag."""
+
+    def window(self, tree, state=None):
+        from types import SimpleNamespace
+
+        from cmux_gtk.window import Window
+        sent = []
+        win = SimpleNamespace(tree=tree, state=state or {"workspaces": {}}, sent=sent, closed=False,
+                              ctl=SimpleNamespace(call=lambda cmd, cb=None, **p: sent.append((cmd, p)),
+                                                  request=lambda op, cb=None, **p: sent.append((op, p))),
+                              toast=lambda text: sent.append(("toast", text)), save_state=lambda: sent.append(("save",)),
+                              queue_render=lambda: None, tab_title=lambda tab: f"tab {tab['surface']}",
+                              workspace_title=lambda ws: ws["name"], ws_by_id=lambda i: next(w for w in tree["workspaces"] if w["id"] == i))
+        for name in ("tab_pinned", "workspace_root", "workspace_info", "close_tab", "close_surface"):
+            setattr(win, name, getattr(Window, name).__get__(win))
+        return win
+
+    def test_new_terminals_open_where_the_workspace_started(self):
+        from types import SimpleNamespace
+
+        from cmux_gtk.window import Window
+        root, later = tempfile.mkdtemp(), tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, later, ignore_errors=True)
+        tab = {"surface": 1, "kind": "pty", "terminal_id": "t1", "terminal_resource_id": "term_1"}
+        ws = {"id": 7, "key": "k", "name": "W", "screens": [{"panes": [{"id": 3, "active_tab": 0, "tabs": [tab]}]}]}
+        win = self.window({"workspaces": [ws]})
+        Window.note_root(win, 1, root)
+        Window.note_root(win, 1, later)  # a later directory does not move the start folder
+        self.assertEqual(win.workspace_root(ws), root)
+        win.active_ws, win.focused = lambda: ws, 1
+        win.meta = SimpleNamespace(cwd={1: later})
+        win.pane_data = lambda pane: ws["screens"][0]["panes"][0]
+        win.surfaces, win.bootstrap = {}, None
+        Window.new_tab(win, 3)
+        self.assertEqual(win.sent[-1], ("new-tab", {"pane": 3, "cwd": root}))
+        win.fill_new_pane = lambda msg, fill: fill(9, lambda r: None)
+        win.ctl.call = lambda cmd, cb=None, **p: (win.sent.append((cmd, p)), cmd == "split" and cb({"ok": True}))
+        Window.split(win, 3, "right")  # the pane's terminal is elsewhere: the new pane gets a terminal in the root
+        self.assertEqual(win.sent[-2:], [("split", {"pane": 3, "dir": "right"}), ("new-tab", {"pane": 9, "cwd": root})])
+        shutil.rmtree(root)
+        self.assertIsNone(win.workspace_root(ws))  # a deleted folder falls back to the focused terminal's directory
+
+    def test_a_pinned_tab_is_not_closed_by_tab_or_workspace_commands(self):
+        from cmux_gtk.window import Window
+        pinned = {"surface": 1, "kind": "pty", "terminal_id": "t1", "terminal_resource_id": "term_1"}
+        other = {"surface": 2, "kind": "pty", "terminal_id": "t2", "terminal_resource_id": "term_2"}
+        ws = {"id": 7, "key": "k", "name": "W", "screens": [{"panes": [{"id": 3, "tabs": [pinned, other]}]}]}
+        win = self.window({"workspaces": [ws]}, {"workspaces": {}, "pinned_tabs": []})
+        Window.on_tab_pin(win, 1)
+        self.assertEqual(win.state["pinned_tabs"], ["t1"])
+        self.assertIn(("set-terminal-idle-policy", {"surface": 1, "idle_close_seconds": None}), win.sent)
+        win.sent.clear()
+        win.close_surface(1)
+        Window.close_workspace(win, 7)
+        self.assertEqual([m[0] for m in win.sent], ["toast", "toast"])
+        win.sent.clear()
+        with unittest.mock.patch("cmux_gtk.history.remember_tab"):
+            Window.on_tab_close_others(win, 2)  # skips the pinned tab
+            self.assertEqual(win.sent, [])
+            Window.on_tab_close_others(win, 1)
+        self.assertEqual(win.sent, [("terminal.close", {"idempotency_key": "cmux-gtk-close-t2", "terminal": "term_2"})])
+        win.sent.clear()
+        Window.on_tab_pin(win, 1)  # unpinned: closes again
+        self.assertEqual(win.state["pinned_tabs"], [])
+
+    def test_sound_only_notifications(self):
+        from types import SimpleNamespace
+
+        from cmux_gtk import window
+        for desktop, popups in ((False, 0), (True, 1)):
+            win = SimpleNamespace(tree={"workspaces": []}, focused=None, is_active=lambda: False, refresh=lambda: None,
+                                  settings={"notification_sound": True, "desktop_notifications": desktop}, session="main",
+                                  notifications=SimpleNamespace(add=lambda ev, key: None), app=unittest.mock.Mock())
+            with unittest.mock.patch.object(window, "play_sound") as sound:
+                window.Window.on_notification(win, {"surface": 4, "notification": 1, "title": "done"})
+            self.assertEqual((sound.call_count, win.app.send_notification.call_count), (1, popups))
+
+    def test_waiting_tag_draws_the_card_apart(self):
+        from types import SimpleNamespace
+
+        from cmux_gtk import kanban
+        info = {}
+        task = kanban.add(info, "wait for review")
+        self.assertTrue(kanban.toggle_tag(info, task["id"], "waiting"))
+        self.assertTrue(kanban.toggle_tag(info, task["id"], "bug"))
+        self.assertEqual(kanban.find(info, task["id"])["tags"], ["bug", "waiting"])
+        panel = kanban.KanbanPanel(SimpleNamespace())
+        self.assertIn("waiting", panel.card(task, 0, 1).get_css_classes())
+        kanban.toggle_tag(info, task["id"], "waiting")
+        self.assertNotIn("waiting", panel.card(task, 0, 1).get_css_classes())
+
+
+class TasksCliTest(unittest.TestCase):
+    """`cmux-gtk tasks` against a temporary state file and a fake workspace list."""
+
+    def setUp(self):
+        from cmux_gtk import store, tasks_cli
+        self.dir = tempfile.mkdtemp(prefix="cmux-gtk-tasks-")
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        tab = {"terminal_resource_id": "term_mine"}
+        mine = {"name": "CMUX", "key": "k-cmux", "resource_id": "ws_1", "short_id": "a", "screens": [{"panes": [{"tabs": [tab]}]}]}
+        other = {"name": "Other", "key": "k-other", "resource_id": "ws_2", "short_id": "b", "screens": []}
+        patches = [unittest.mock.patch.object(store.GLib, "get_user_state_dir", return_value=self.dir),
+                   unittest.mock.patch.object(tasks_cli, "list_workspaces", return_value=[other, mine]),
+                   unittest.mock.patch.dict(os.environ, {"CMUX_TUI_SOCKET": "/x/main.sock", "CMUX_TUI_TERMINAL_ID": "term_mine"})]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.store, self.cli = store, tasks_cli
+
+    def call(self, *argv):
+        with unittest.mock.patch("builtins.print") as out:
+            self.cli.main(list(argv))
+        return out.call_args[0][0]
+
+    def test_an_agent_adds_updates_moves_and_lists_cards_of_its_own_workspace(self):
+        ident = self.call("add", "fix detached", "--tags", "bug", "--priority", "high", "--description", "why")
+        self.call("add", "elsewhere", "-w", "Other")
+        self.call("update", ident[:4], "--title", "fix [detached]", "--priority", "none")
+        self.call("move", ident, "doing")
+        listed = json.loads(self.call("list", "--json"))
+        self.assertEqual(listed, [{"id": ident, "title": "fix [detached]", "column": "doing", "tags": ["bug"], "description": "why"}])
+        state = self.store.state_file("main")
+        self.assertEqual([t["title"] for t in state["workspaces"]["k-other"]["kanban"]], ["elsewhere"])
+        self.call("delete", ident)
+        self.assertEqual(self.call("list"), "(no tasks)")
+
+    def test_bad_input_exits_without_touching_the_board(self):
+        for argv in (["add", "x", "--tags", "nope"], ["update", "zzz", "--title", "x"], ["add", "  "], ["list", "-w", "missing"]):
+            with self.assertRaises(SystemExit):
+                self.call(*argv)
+        self.assertEqual(self.call("list"), "(no tasks)")
+
+
+class TasksLiveReloadTest(unittest.TestCase):
+    def test_the_window_takes_boards_from_disk_and_keeps_its_other_state(self):
+        from types import SimpleNamespace
+        from cmux_gtk import store
+        from cmux_gtk.window import Window
+        dir_ = tempfile.mkdtemp(prefix="cmux-gtk-live-")
+        self.addCleanup(shutil.rmtree, dir_, ignore_errors=True)
+        with unittest.mock.patch.object(store.GLib, "get_user_state_dir", return_value=dir_):
+            state = store.state_file("main")
+            state["workspaces"] = {"a": {"color": "red", "kanban": [{"id": "1", "title": "mine", "column": "todo"}]}}
+            state.save()
+            win = SimpleNamespace(state=state, state_reload=1, closed=False, views_changed=unittest.mock.Mock())
+            disk = store.state_file("main")  # what `cmux-gtk tasks` writes: a new board and a board for a new workspace
+            disk["workspaces"]["a"]["kanban"].append({"id": "2", "title": "from codex", "column": "todo"})
+            disk["workspaces"]["b"] = {"kanban": [{"id": "3", "title": "new ws", "column": "doing"}]}
+            disk.save()
+            state["workspaces"]["a"]["color"] = "blue"  # unsaved window state is not overwritten by the reload
+            Window.reload_tasks(win)
+        self.assertEqual([t["id"] for t in state["workspaces"]["a"]["kanban"]], ["1", "2"])
+        self.assertEqual(state["workspaces"]["a"]["color"], "blue")
+        self.assertEqual(state["workspaces"]["b"]["kanban"][0]["title"], "new ws")
+        self.assertEqual((win.state_reload, win.views_changed.call_count), (0, 1))
+        with unittest.mock.patch.object(store.GLib, "get_user_state_dir", return_value=dir_):
+            Window.reload_tasks(win)  # nothing new on disk: no redraw
+        self.assertEqual(win.views_changed.call_count, 1)
+
+
 class KanbanTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="cmux-gtk-kanban-")
@@ -832,6 +996,21 @@ class KanbanTest(unittest.TestCase):
         self.assertEqual(kanban.tasks(info)[0]["tags"], ["feature", "idea"])
         info["kanban"][0]["tags"] = "bug"
         self.assertNotIn("tags", kanban.tasks(info)[0])
+        self.assertTrue(kanban.toggle_tag(info, task["id"], "doubt"))
+        self.assertEqual(kanban.find(info, task["id"])["tags"], ["doubt"])
+
+    def test_description_is_set_cleared_and_validated(self):
+        """A task's plain-text description is trimmed, cleared by blank text, and dropped when a hand edit breaks it."""
+        from cmux_gtk import kanban
+        info = {}
+        task = kanban.add(info, "refactor")
+        self.assertTrue(kanban.set_description(info, task["id"], "  line one\nline two  "))
+        self.assertEqual(kanban.find(info, task["id"])["description"], "line one\nline two")
+        self.assertTrue(kanban.set_description(info, task["id"], "   "))
+        self.assertNotIn("description", kanban.find(info, task["id"]))
+        self.assertFalse(kanban.set_description(info, "missing", "x"))
+        info["kanban"][0]["description"] = 42
+        self.assertNotIn("description", kanban.tasks(info)[0])
 
 class SidebarViewsTest(unittest.TestCase):
     def setUp(self):

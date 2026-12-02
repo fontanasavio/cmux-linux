@@ -62,8 +62,8 @@ class SettingsDialog(Adw.PreferencesDialog):
         page.add(dock)
 
         notes = Adw.PreferencesGroup(title="Notifications")
-        notes.add(self.switch("desktop_notifications", "Desktop notifications while cmux is in the background"))
-        notes.add(self.switch("notification_sound", "Play a sound for notifications you are not looking at"))
+        notes.add(self.switch("desktop_notifications", "Desktop pop-ups while cmux is in the background (off with sound on: sound only)"))
+        notes.add(self.switch("notification_sound", "Play a sound for notifications and agent requests you are not looking at"))
         feed_row = Adw.SwitchRow(title="Answer Claude Code permission requests in the Feed",
                                  subtitle="Adds a PermissionRequest hook to ~/.claude/settings.json (a backup is kept). "
                                           "Other PermissionRequest hooks still run; without an answer here, Claude asks as usual.",

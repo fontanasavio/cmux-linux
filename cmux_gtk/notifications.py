@@ -3,11 +3,18 @@
 The server keeps only unread markers on tabs; titles and bodies arrive once as `notification` events, so this window
 keeps them, newest first.
 """
+import shutil
 import time
 
-from gi.repository import Adw, GLib, Gtk, Pango
+from gi.repository import Adw, Gio, GLib, Gtk, Pango
 
 LIMIT = 200
+
+
+def play_sound():
+    """The desktop's "new message" sound from its sound theme, when libcanberra's player is installed."""
+    if shutil.which("canberra-gtk-play"):
+        Gio.Subprocess.new(["canberra-gtk-play", "-i", "message-new-instant", "-d", "cmux"], Gio.SubprocessFlags.NONE)
 
 
 def ago(seconds):
