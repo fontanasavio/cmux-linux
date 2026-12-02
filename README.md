@@ -100,6 +100,26 @@ single-instance identity.
   - Files: the repository's file tree; a file opens in `$VISUAL`/`$EDITOR`, right-click inserts or copies its path.
   - Find: text search of the focused terminal's repository (ripgrep, else git grep or grep); a result opens at its
     line in `$VISUAL`/`$EDITOR`.
+  - Tasks (the ☑ button beside the bell, or Show Tasks in the palette; the button toggles it), its own panel without the other tabs: the current workspace's board with To do, In progress and Done side by side. `+` adds a task
+    to a column; drag a card to another column or place, or use its ⋮ menu (Edit, Move to…, Priority: Urgent/High/Medium/Low in the workspace red/orange/yellow/blue, Tag: Feature/Bug/Idea in teal/pink/purple, Move Up/Down, Delete),
+    which also works from the keyboard. Tasks are kept in this window's session state under the workspace's durable
+    key, separate from its status and checklist, and stay local: nothing is synced.
+- Sidebar views: tabs above the left sidebar. Workspaces is the standard list; `+` adds a named view and its ⋮ menu
+  edits, renames, moves left or right, or deletes it. The selected view and the order are kept across restarts, and
+  switching views never creates, closes or renames a workspace. Edit View… composes a view from these blocks, shown
+  top to bottom with current data:
+
+  | Block | Fields | Group | Filter | Sort |
+  | --- | --- | --- | --- | --- |
+  | Workspaces | status, branch, unread, agent, tasks | none, status | all, unread, with agents, a status | sidebar order, title, status, unread |
+  | Status Summary | — | — | — | — |
+  | Tasks (every workspace) | workspace, column | none, workspace, column | all, a column | board order, title |
+  | Agent Activity | workspace, tab | none, workspace | all, working, needs input, done | sidebar order, state |
+
+  Selecting a row selects its workspace; a task row also opens the Tasks board. Views are saved in
+  `~/.config/cmux-gtk/sidebars.json` (`version`, `selected`, `views` with `id`, `name` and `blocks`). Unknown blocks,
+  keys and values are dropped with a message, and a file that does not parse is kept as `sidebars.json.invalid`.
+  Views run no code and have no commands, file or network access; layout is the block list, nothing freer.
 - Closing a tab ends its terminal, as on macOS. Reopen Last Closed brings back the tab, browser or workspace in the
   same place; Terminals Without a Tab lists terminals the server still runs unseen and puts them back into a tab.
 - `cmux.json` (project `cmux.json` or `.cmux/cmux.json`, and `~/.config/cmux/cmux.json`): `command` entries,
@@ -138,7 +158,7 @@ Mac ⌘ is Ctrl+Shift (plain Ctrl keys belong to the terminal), ⌘⇧ is Ctrl+S
 ## Not ported
 
 Services the Mac app gets from cmux Cloud or Apple platforms: Cloud workspaces and machines, iOS pairing and the iOS
-simulator, account and billing, agent chat. Custom sidebars (written in a SwiftUI format). Resuming agent sessions
+simulator, account and billing, agent chat. The Mac's custom sidebars written in a SwiftUI format (sidebar views above are the Linux way). Resuming agent sessions
 (Claude Code, Codex) after a restart. Codex, OpenCode and the YAML/TOML-configured agents (Hermes, Kimi, Kiro) have no
 Feed bridge here; SF Symbol icons in `cmux.json` are ignored.
 

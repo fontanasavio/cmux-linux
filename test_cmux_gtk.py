@@ -685,5 +685,268 @@ class HelperTest(unittest.TestCase):
                 os.environ["XDG_CONFIG_HOME"] = old
 
 
+class KanbanTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="cmux-gtk-kanban-")
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+
+    def state(self):
+        from cmux_gtk import store
+        with unittest.mock.patch.object(store.GLib, "get_user_state_dir", return_value=self.dir):
+            return store.state_file("main")
+
+    def test_tasks_are_per_workspace_key_and_survive_a_restart(self):
+        from cmux_gtk import kanban
+        state = self.state()
+        a = state["workspaces"].setdefault("ws-key-a", {"status": "review", "checklist": [{"text": "keep", "done": True}]})
+        b = state["workspaces"].setdefault("ws-key-b", {})
+        first, second = kanban.add(a, "write tests"), kanban.add(a, "ship", "doing")
+        kanban.add(b, "other workspace")
+        self.assertIsNone(kanban.add(a, "   "))
+        state.save()
+
+        again = self.state()  # a restart reads the file back
+        a, b = again["workspaces"]["ws-key-a"], again["workspaces"]["ws-key-b"]
+        self.assertEqual([t["title"] for t in kanban.column(a, "todo")], ["write tests"])
+        self.assertEqual([t["title"] for t in kanban.column(a, "doing")], ["ship"])
+        self.assertEqual([t["title"] for t in kanban.tasks(b)], ["other workspace"])
+        self.assertEqual((a["status"], a["checklist"]), ("review", [{"text": "keep", "done": True}]))  # untouched
+        self.assertEqual({first["id"], second["id"]}, {t["id"] for t in kanban.tasks(a)})
+
+    def test_edit_move_order_and_delete(self):
+        from cmux_gtk import kanban
+        info = {}
+        one, two, three = (kanban.add(info, t)["id"] for t in ("one", "two", "three"))
+        self.assertTrue(kanban.edit(info, two, " two! "))
+        self.assertFalse(kanban.edit(info, two, ""))
+        self.assertTrue(kanban.move(info, three, "todo", 0))
+        self.assertEqual([t["title"] for t in kanban.column(info, "todo")], ["three", "one", "two!"])
+        self.assertTrue(kanban.move(info, one, "done"))
+        self.assertTrue(kanban.move(info, two, "done", 0))
+        self.assertEqual([t["title"] for t in kanban.column(info, "done")], ["two!", "one"])
+        self.assertTrue(kanban.step(info, one, -1))
+        self.assertEqual([t["title"] for t in kanban.column(info, "done")], ["one", "two!"])
+        self.assertFalse(kanban.step(info, one, -1))  # already first
+        self.assertFalse(kanban.move(info, one, "nowhere"))
+        self.assertTrue(kanban.delete(info, three))
+        self.assertFalse(kanban.delete(info, three))
+        self.assertEqual([t["title"] for t in kanban.tasks(info)], ["one", "two!"])
+
+    def test_malformed_tasks_are_dropped(self):
+        from cmux_gtk import kanban
+        info = {"kanban": [{"id": "x", "title": "ok", "column": "doing"}, {"title": "no id"}, "junk", {"id": "y", "title": "t", "column": "later"}]}
+        self.assertEqual(kanban.tasks(info), [{"id": "x", "title": "ok", "column": "doing"}])
+        self.assertEqual(kanban.tasks({"kanban": 3}), [])
+
+    def test_board_follows_the_active_workspace(self):
+        """Switching workspaces shows the other workspace's tasks, never a mix."""
+        from types import SimpleNamespace
+
+        from cmux_gtk import kanban
+        state = {"workspaces": {"k1": {}, "k2": {}}}
+        kanban.add(state["workspaces"]["k1"], "first board")
+        current = {"ws": {"id": 1, "key": "k1"}}
+        win = SimpleNamespace(state=state, active_ws=lambda: current["ws"], workspace_title=lambda ws: ws["key"],
+                              workspace_info=lambda key: state["workspaces"].setdefault(key, {}), save_state=lambda: None,
+                              views_changed=lambda: None)
+        panel = kanban.KanbanPanel(win)
+
+        def titles():
+            found, stack = [], [panel.columns]
+            while stack:
+                widget = stack.pop()
+                if hasattr(widget, "task_id"):
+                    found.append(widget.task_title)
+                child = widget.get_first_child()
+                while child is not None:
+                    stack.append(child)
+                    child = child.get_next_sibling()
+            return found
+        panel.refresh()
+        self.assertEqual(titles(), ["first board"])
+        current["ws"] = {"id": 2, "key": "k2"}
+        panel.refresh()
+        self.assertEqual(titles(), [])
+        kanban.add(panel.info(), "second board")
+        panel.changed()
+        self.assertEqual(state["workspaces"]["k1"]["kanban"][0]["title"], "first board")
+        self.assertEqual(titles(), ["second board"])
+
+
+    def test_dropping_a_card_on_another_column_changes_its_status(self):
+        """A card dragged onto In progress, then onto Done, takes each column's status and stays saved."""
+        from types import SimpleNamespace
+
+        from gi.repository import GLib
+
+        from cmux_gtk import kanban
+        state, saved = {"workspaces": {"k1": {}}}, []
+        info = state["workspaces"]["k1"]
+        task = kanban.add(info, "ship it")
+        kanban.add(info, "already doing", "doing")
+        win = SimpleNamespace(state=state, active_ws=lambda: {"id": 1, "key": "k1"}, workspace_title=lambda ws: "W",
+                              workspace_info=lambda key: state["workspaces"].setdefault(key, {}),
+                              save_state=lambda: saved.append(1), views_changed=lambda: None)
+        panel = kanban.KanbanPanel(win)
+        panel.refresh()
+        columns = {}
+        box = panel.columns.get_first_child()
+        for col in kanban.COLUMN_IDS:
+            columns[col], box = box.get_last_child(), box.get_next_sibling()  # the column's cards box
+        self.assertTrue(panel.on_drop(None, task["id"], 0, 10_000, columns["doing"], "doing"))
+        self.assertEqual([t["title"] for t in kanban.column(info, "doing")], ["already doing", "ship it"])
+        self.assertTrue(panel.on_drop(None, task["id"], 0, 0, columns["done"], "done"))
+        self.assertEqual(kanban.find(info, task["id"])["column"], "done")
+        self.assertFalse(panel.on_drop(None, "missing", 0, 0, columns["todo"], "todo"))
+        while GLib.MainContext.default().iteration(False):
+            pass
+        self.assertTrue(saved)
+
+    def test_priority_is_set_cleared_and_validated(self):
+        """A task's urgency level is saved, can be removed, and a hand-edited unknown level is dropped, not the task."""
+        from cmux_gtk import kanban
+        info = {}
+        task = kanban.add(info, "fix prod")
+        self.assertTrue(kanban.set_priority(info, task["id"], "urgent"))
+        self.assertEqual(kanban.find(info, task["id"])["priority"], "urgent")
+        self.assertFalse(kanban.set_priority(info, task["id"], "whenever"))
+        self.assertFalse(kanban.set_priority(info, "missing", "low"))
+        self.assertTrue(kanban.set_priority(info, task["id"], None))
+        self.assertNotIn("priority", kanban.find(info, task["id"]))
+        info["kanban"][0]["priority"] = "asap"
+        self.assertEqual(kanban.tasks(info), [{"id": task["id"], "title": "fix prod", "column": "todo"}])
+
+    def test_tags_toggle_keep_order_and_drop_unknown(self):
+        """Feature/Bug/Idea tags toggle on and off in a fixed order; unknown or duplicate tags from a hand edit are dropped."""
+        from cmux_gtk import kanban
+        info = {}
+        task = kanban.add(info, "crash on save")
+        self.assertTrue(kanban.toggle_tag(info, task["id"], "idea"))
+        self.assertTrue(kanban.toggle_tag(info, task["id"], "bug"))
+        self.assertEqual(kanban.find(info, task["id"])["tags"], ["bug", "idea"])
+        self.assertFalse(kanban.toggle_tag(info, task["id"], "chore"))
+        self.assertTrue(kanban.toggle_tag(info, task["id"], "bug"))
+        self.assertTrue(kanban.toggle_tag(info, task["id"], "idea"))
+        self.assertNotIn("tags", kanban.find(info, task["id"]))
+        info["kanban"][0]["tags"] = ["idea", "x", "feature", "idea"]
+        self.assertEqual(kanban.tasks(info)[0]["tags"], ["feature", "idea"])
+        info["kanban"][0]["tags"] = "bug"
+        self.assertNotIn("tags", kanban.tasks(info)[0])
+
+class SidebarViewsTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="cmux-gtk-views-")
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.path = os.path.join(self.dir, "sidebars.json")
+
+    def test_create_edit_select_reorder_remove_and_persist(self):
+        from cmux_gtk import views
+        s = views.Sidebars(self.path)
+        self.assertEqual((s.views, s.errors), ([], []))
+        review = s.add("Review")
+        agents = s.add("  ", [views.new_block("agents")])
+        self.assertEqual(agents["name"], "View 2")
+        self.assertEqual(s.data["selected"], agents["id"])  # a new view is shown
+        block = {**views.new_block("workspaces"), "group": "status", "sort": "title", "fields": ["branch", "status"]}
+        self.assertEqual(s.update(review["id"], "Code review", [block, views.new_block("tasks")]), [])
+        self.assertTrue(s.move(agents["id"], -1))
+        self.assertFalse(s.move(agents["id"], -1))
+        s.select(review["id"])
+        s.save()
+
+        again = views.Sidebars(self.path)
+        self.assertEqual([v["name"] for v in again.views], ["View 2", "Code review"])
+        self.assertEqual(again.data["selected"], review["id"])
+        self.assertEqual(again.view(review["id"])["blocks"][0]["fields"], ["status", "branch"])  # canonical order
+        self.assertEqual(again.view(review["id"])["blocks"][0]["group"], "status")
+        again.remove(review["id"])
+        self.assertIsNone(again.data["selected"])  # back to the workspace list
+        again.select("no-such-view")
+        self.assertIsNone(again.data["selected"])
+
+    def test_invalid_config_is_reported_and_reset(self):
+        import json
+
+        from cmux_gtk import views
+        with open(self.path, "w") as f:
+            json.dump({"selected": "gone", "views": [
+                {"id": "a", "name": "Ok", "blocks": [{"type": "script", "code": "rm -rf ~"},
+                                                     {"type": "workspaces", "sort": "random", "fields": ["status", "secret"], "command": "x"}]},
+                {"id": "a", "name": ""}, "junk", {"name": "Bad blocks", "blocks": "nope"}]}, f)
+        s = views.Sidebars(self.path)
+        self.assertEqual([v["name"] for v in s.views], ["Ok", "View 2", "Bad blocks"])
+        self.assertEqual(len({v["id"] for v in s.views}), 3)
+        self.assertEqual(s.views[0]["blocks"], [{"type": "workspaces", "fields": ["status"], "group": "none", "filter": "all", "sort": "sidebar"}])
+        self.assertIsNone(s.data["selected"])
+        text = " | ".join(s.errors)
+        for expected in ("unknown block 'script'", "command", "sort 'random'", "unknown fields", "duplicate id", "not an object", "blocks is not a list"):
+            self.assertIn(expected, text)
+
+        with open(self.path, "w") as f:
+            f.write("{not json")
+        broken = views.Sidebars(self.path)
+        self.assertEqual(broken.views, [])
+        self.assertTrue(os.path.exists(self.path + ".invalid"))  # the person's text is kept, not overwritten
+        self.assertIn("could not read it", broken.errors[0])
+
+    def test_blocks_show_current_data_with_allowed_actions(self):
+        from cmux_gtk import views
+        workspaces = [
+            {"id": 7, "key": "k7", "order": 0, "title": "api", "status": "working", "branch": "main", "unread": 2,
+             "agents": [("claude", "blocked")], "tasks": [{"id": "t1", "title": "fix bug", "column": "doing"}]},
+            {"id": 8, "key": "k8", "order": 1, "title": "Docs", "status": "", "branch": "", "unread": 0, "agents": [],
+             "tasks": [{"id": "t2", "title": "add guide", "column": "todo"}, {"id": "t3", "title": "done thing", "column": "done"}]},
+        ]
+        rows = views.rows({**views.new_block("workspaces"), "sort": "title"}, workspaces)
+        self.assertEqual([(r["title"], r["action"]) for r in rows], [("api", ("select", 7)), ("Docs", ("select", 8))])
+        self.assertEqual(rows[0]["subtitle"], "Working · main · 2 unread · Needs input · 0/1 tasks done")
+        self.assertEqual(rows[1]["subtitle"], "1/2 tasks done")
+        unread_only = views.rows({**views.new_block("workspaces"), "filter": "unread", "fields": []}, workspaces)
+        self.assertEqual([(r["title"], r["subtitle"]) for r in unread_only], [("api", "")])
+        by_status = views.rows({**views.new_block("workspaces"), "group": "status"}, workspaces)
+        self.assertEqual([(r["kind"], r["title"]) for r in by_status], [("header", "Working"), ("item", "api"), ("header", "No Status"), ("item", "Docs")])
+        tasks = views.rows({**views.new_block("tasks"), "group": "column"}, workspaces)
+        self.assertEqual([r["title"] for r in tasks], ["To do", "add guide", "In progress", "fix bug", "Done", "done thing"])
+        self.assertEqual(tasks[3]["action"], ("task", 7))
+        self.assertEqual(views.rows({**views.new_block("tasks"), "filter": "done"}, workspaces)[0]["subtitle"], "Docs · Done")
+        agents = views.rows(views.new_block("agents"), workspaces)
+        self.assertEqual([(r["title"], r["subtitle"], r["action"]) for r in agents], [("Needs input", "api · claude", ("select", 7))])
+        status = views.rows(views.new_block("status"), workspaces)
+        self.assertEqual([(r["title"], r["subtitle"]) for r in status][:2], [("No Status", "1 workspace"), ("Todo", "0 workspaces")])
+        self.assertTrue(all(r.get("action") is None for r in status))
+
+    def test_switching_views_keeps_workspaces_and_runs_only_selection(self):
+        """Picking a view or a row never creates, closes or renames a workspace: it only selects one."""
+        from types import SimpleNamespace
+
+        from gi.repository import Gtk
+
+        from cmux_gtk import views
+        s = views.Sidebars(self.path)
+        view = s.add("Mine", [views.new_block("tasks")])
+        selected, shown = [], []
+        tree = {"workspaces": [{"id": 3, "key": "k3", "screens": []}]}
+        win = SimpleNamespace(tree=tree, state={"workspaces": {"k3": {"kanban": [{"id": "t", "title": "do it", "column": "todo"}]}}},
+                              tab_title=lambda t: "", agent_status=lambda t: None, workspace_title=lambda ws: "proj",
+                              meta=SimpleNamespace(summary=lambda ws: (None, None, None, [])), select_workspace=selected.append,
+                              show_right=shown.append, prompt=None, toast=self.fail)
+        win.app = SimpleNamespace(sidebars=s, get_windows=lambda: [win])
+        win.views_changed = lambda: bar.refresh()
+        stack = Gtk.Stack()
+        stack.add_named(Gtk.Label(), "workspaces")
+        bar = views.ViewsBar(win, stack)
+        self.assertEqual(stack.get_visible_child_name(), "view")
+        row = bar.list.get_row_at_index(1)
+        self.assertEqual(row.action, ("task", 3))
+        bar.run(row.action)
+        self.assertEqual((selected, shown), ([3], ["kanban"]))
+        bar.pick(None)
+        self.assertEqual(stack.get_visible_child_name(), "workspaces")
+        self.assertIsNone(views.Sidebars(self.path).data["selected"])  # the choice is saved
+        bar.pick(view["id"])
+        self.assertEqual(views.Sidebars(self.path).data["selected"], view["id"])
+        self.assertEqual(tree, {"workspaces": [{"id": 3, "key": "k3", "screens": []}]})
+
+
 if __name__ == "__main__":
     unittest.main()
