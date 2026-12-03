@@ -99,6 +99,8 @@ class Metadata:
     def on_info(self, surface, msg):
         data = msg.get("data") or {}
         cwd = data.get("foreground_cwd") or data.get("cwd")
+        if msg.get("ok"):
+            self.win.note_root(surface, data.get("cwd") or cwd)  # the spawn directory, before any foreground program's
         if msg.get("ok") and (self.cwd.get(surface), self.pid.get(surface)) != (cwd, data.get("pid")):
             self.cwd[surface], self.pid[surface] = cwd, data.get("pid")
             self.win.queue_sidebar()

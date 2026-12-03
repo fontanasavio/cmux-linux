@@ -16,6 +16,7 @@ from .actions import ACTIONS, accels  # noqa: E402
 from . import __version__  # noqa: E402
 from .conn import reachable, socket_path  # noqa: E402
 from .feed import FeedService, describe, kind_of  # noqa: E402
+from .notifications import play_sound  # noqa: E402
 from .sidebar import STRIPE_CSS  # noqa: E402
 from .store import settings_file  # noqa: E402
 from .window import Window  # noqa: E402
@@ -205,6 +206,10 @@ class App(Adw.Application):
         """A permission request arrived: show it, and notify when no cmux window is in front."""
         self.on_feed_changed()
         if any(w.is_active() for w in self.windows()):
+            return
+        if self.settings["notification_sound"]:
+            play_sound()
+        if not self.settings["desktop_notifications"]:
             return
         payload, agent = item["request"]["payload"], str(item["request"].get("agent", "Agent")).title()
         tool, detail = describe(payload)
