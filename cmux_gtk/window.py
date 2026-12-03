@@ -27,7 +27,6 @@ from .settings import SettingsDialog, accel_label
 from .sidebar import COLORS, WorkspaceRow, short_path
 from .store import state_file
 from .terminal import Term
-from .views import ViewsBar
 
 DEFAULT_NAME = re.compile(r"^(workspace-)?\d+$")
 TREE_EVENTS = ("tree-changed", "layout-changed", "surface-exited", "empty")
@@ -46,7 +45,9 @@ SSH_DESTINATION = re.compile(r"^[\w.@%+:\[\]/-]+$")
 
 
 def icon_button(icon, tooltip, action):
-    return Gtk.Button(icon_name=icon, tooltip_text=tooltip, action_name=action)
+    # A header button that kept the focus after a click took the next Space or Enter meant for the terminal: the
+    # Tasks button closed the board again as soon as the person typed. Keyboard users still reach it with Tab.
+    return Gtk.Button(icon_name=icon, tooltip_text=tooltip, action_name=action, focus_on_click=False)
 
 
 def menu_item(label, action, target):
@@ -105,16 +106,11 @@ class Window(Adw.ApplicationWindow):
     def build(self):
         self.sidebar = Gtk.ListBox(css_classes=["navigation-sidebar", "cmux-sidebar"], selection_mode=Gtk.SelectionMode.MULTIPLE)
         self.sidebar.connect("row-activated", self.on_workspace_clicked)
-        # The standard workspace list, or a custom view (views.py) picked in the tabs above it.
-        side_stack = Gtk.Stack(vexpand=True)
-        side_stack.add_named(Gtk.ScrolledWindow(child=self.sidebar, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER), "workspaces")
-        self.views_bar = ViewsBar(self, side_stack)
-        self.views_bar.append(side_stack)
-        side = Adw.ToolbarView(content=self.views_bar)
+        side = Adw.ToolbarView(content=Gtk.ScrolledWindow(child=self.sidebar, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER))
         side_header = Adw.HeaderBar(show_title=False, show_end_title_buttons=False)
         side_header.pack_start(icon_button("sidebar-show-symbolic", "Toggle Sidebar", "win.toggle-sidebar"))
         self.bell = Gtk.MenuButton(icon_name="preferences-system-notifications-symbolic", tooltip_text="Notifications",
-                                   popover=NotificationsPopover(self))
+                                   popover=NotificationsPopover(self), focus_on_click=False)
         self.bell_badge = Gtk.Label(css_classes=["bell-badge"], halign=Gtk.Align.END, valign=Gtk.Align.START,
                                     visible=False, can_target=False)
         bell = Gtk.Overlay(child=self.bell)
@@ -443,7 +439,6 @@ class Window(Adw.ApplicationWindow):
                 self.sidebar.select_row(row)
         ws = active(workspaces)
         self.update_title(ws)
-        self.views_bar.refresh()  # a custom view follows the same data as the cards
 
     def keep_order(self, workspaces):
         """Move one misplaced workspace per tree update until the server order matches pins and groups."""
@@ -615,6 +610,10 @@ class Window(Adw.ApplicationWindow):
             widget.set_visible(mode != "kanban")
         if mode != "kanban":
             self.right_stack.set_visible_child_name(mode)
+        else:  # the board is read beside the terminal, so typing goes on there
+            widget = self.surfaces.get(self.focused)
+            if widget is not None:
+                widget.focus_surface()
         self.on_right_mode()
 
     def right_mode(self):
@@ -659,14 +658,13 @@ class Window(Adw.ApplicationWindow):
                 else:
                     mine.setdefault(key, {})["kanban"] = board
         if changed:
-            self.views_changed()
+            self.tasks_changed()
         return GLib.SOURCE_REMOVE
 
-    def views_changed(self):
-        """Sidebar views or tasks changed (here or in another window): redraw what shows them."""
+    def tasks_changed(self):
+        """Tasks changed (here, in another window or through `cmux-gtk tasks`): redraw the board if it shows."""
         if self.closed:
             return
-        self.views_bar.refresh()
         if self.right_mode() == "kanban":
             self.kanban_panel.refresh()
 

@@ -775,9 +775,60 @@ class WorkspaceCardsTest(unittest.TestCase):
         self.assertTrue(kanban.toggle_tag(info, task["id"], "bug"))
         self.assertEqual(kanban.find(info, task["id"])["tags"], ["bug", "waiting"])
         panel = kanban.KanbanPanel(SimpleNamespace())
-        self.assertIn("waiting", panel.card(task, 0, 1).get_css_classes())
+        frame = panel.card(task, 0, 1)  # the G2 frame around the card carries the task and draws its border
+        self.assertEqual((frame.task_id, frame.border()[1:]), (task["id"], (1, [4, 3])))
+        self.assertIn("waiting", frame.get_child().get_css_classes())
         kanban.toggle_tag(info, task["id"], "waiting")
-        self.assertNotIn("waiting", panel.card(task, 0, 1).get_css_classes())
+        frame = panel.card(task, 0, 1)
+        self.assertNotIn("waiting", frame.get_child().get_css_classes())
+        self.assertIsNone(frame.border()[2])  # a solid hairline
+
+    def test_header_buttons_leave_the_keyboard_in_the_terminal(self):
+        """The Tasks button kept the focus after a click, so the next Space typed for the terminal closed the board."""
+        from cmux_gtk.window import icon_button
+        self.assertFalse(icon_button("checkbox-checked-symbolic", "Tasks", "win.show-tasks").get_focus_on_click())
+
+    def test_g2_corners(self):
+        """Superellipse corners: zero curvature where they meet the edges, the same 45-degree inset as a CSS radius."""
+        import math
+
+        from gi.repository import Gdk, Graphene, Gsk, Gtk
+
+        from cmux_gtk import g2
+        unit = g2.corner(steps=400)
+        for got, want in zip(unit[0] + unit[-1], (0.0, 1.0, 1.0, 0.0)):  # from the left edge to the top edge
+            self.assertAlmostEqual(got, want, places=6)
+
+        def curvature(a, b, c):  # Menger curvature of three points
+            ab, bc, ca = math.dist(a, b), math.dist(b, c), math.dist(c, a)
+            area2 = abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
+            return 2 * area2 / (ab * bc * ca)
+        ends = curvature(*unit[:3]), curvature(*unit[-3:])
+        middle = curvature(*unit[199:202])
+        self.assertTrue(all(k < 0.05 * middle for k in ends), (ends, middle))  # a circle would be 1/r everywhere
+        points = g2.outline(120, 60, 12)
+        self.assertTrue(all(0 <= x <= 120 and 0 <= y <= 60 for x, y in points))
+        self.assertEqual(len(points), 4 * (g2.STEPS + 1))
+        snap = Gtk.Snapshot()
+        snap.push_fill(g2.path(120, 60, 12), Gsk.FillRule.WINDING)
+        snap.append_color(g2.rgba("#ffffff"), Graphene.Rect().init(0, 0, 120, 60))
+        snap.pop()
+        renderer = Gsk.CairoRenderer.new()
+        renderer.realize_for_display(Gdk.Display.get_default())
+        try:
+            texture = renderer.render_texture(snap.to_node(), Graphene.Rect().init(0, 0, 120, 60))
+        finally:
+            renderer.unrealize()
+        down = Gdk.TextureDownloader.new(texture)
+        down.set_format(Gdk.MemoryFormat.R8G8B8A8)
+        data, stride = down.download_bytes()
+        pixels = data.get_data()
+
+        def alpha(x, y):
+            return pixels[y * stride + x * 4 + 3]
+        self.assertEqual((alpha(0, 0), alpha(60, 30), alpha(60, 0), alpha(0, 30)), (0, 255, 255, 255))
+        inset = next(i for i in range(24) if alpha(i, i) > 127)
+        self.assertEqual(inset, round(12 * (1 - 2 ** -0.5)))  # as far in as a 12 px circular corner
 
 
 class TasksCliTest(unittest.TestCase):
@@ -833,7 +884,7 @@ class TasksLiveReloadTest(unittest.TestCase):
             state = store.state_file("main")
             state["workspaces"] = {"a": {"color": "red", "kanban": [{"id": "1", "title": "mine", "column": "todo"}]}}
             state.save()
-            win = SimpleNamespace(state=state, state_reload=1, closed=False, views_changed=unittest.mock.Mock())
+            win = SimpleNamespace(state=state, state_reload=1, closed=False, tasks_changed=unittest.mock.Mock())
             disk = store.state_file("main")  # what `cmux-gtk tasks` writes: a new board and a board for a new workspace
             disk["workspaces"]["a"]["kanban"].append({"id": "2", "title": "from codex", "column": "todo"})
             disk["workspaces"]["b"] = {"kanban": [{"id": "3", "title": "new ws", "column": "doing"}]}
@@ -843,10 +894,10 @@ class TasksLiveReloadTest(unittest.TestCase):
         self.assertEqual([t["id"] for t in state["workspaces"]["a"]["kanban"]], ["1", "2"])
         self.assertEqual(state["workspaces"]["a"]["color"], "blue")
         self.assertEqual(state["workspaces"]["b"]["kanban"][0]["title"], "new ws")
-        self.assertEqual((win.state_reload, win.views_changed.call_count), (0, 1))
+        self.assertEqual((win.state_reload, win.tasks_changed.call_count), (0, 1))
         with unittest.mock.patch.object(store.GLib, "get_user_state_dir", return_value=dir_):
             Window.reload_tasks(win)  # nothing new on disk: no redraw
-        self.assertEqual(win.views_changed.call_count, 1)
+        self.assertEqual(win.tasks_changed.call_count, 1)
 
 
 class KanbanTest(unittest.TestCase):
@@ -912,7 +963,7 @@ class KanbanTest(unittest.TestCase):
         current = {"ws": {"id": 1, "key": "k1"}}
         win = SimpleNamespace(state=state, active_ws=lambda: current["ws"], workspace_title=lambda ws: ws["key"],
                               workspace_info=lambda key: state["workspaces"].setdefault(key, {}), save_state=lambda: None,
-                              views_changed=lambda: None)
+                              tasks_changed=lambda: None)
         panel = kanban.KanbanPanel(win)
 
         def titles():
@@ -950,13 +1001,13 @@ class KanbanTest(unittest.TestCase):
         kanban.add(info, "already doing", "doing")
         win = SimpleNamespace(state=state, active_ws=lambda: {"id": 1, "key": "k1"}, workspace_title=lambda ws: "W",
                               workspace_info=lambda key: state["workspaces"].setdefault(key, {}),
-                              save_state=lambda: saved.append(1), views_changed=lambda: None)
+                              save_state=lambda: saved.append(1), tasks_changed=lambda: None)
         panel = kanban.KanbanPanel(win)
         panel.refresh()
         columns = {}
         box = panel.columns.get_first_child()
         for col in kanban.COLUMN_IDS:
-            columns[col], box = box.get_last_child(), box.get_next_sibling()  # the column's cards box
+            columns[col], box = box.get_child().get_last_child(), box.get_next_sibling()  # G2 frame > column > cards
         self.assertTrue(panel.on_drop(None, task["id"], 0, 10_000, columns["doing"], "doing"))
         self.assertEqual([t["title"] for t in kanban.column(info, "doing")], ["already doing", "ship it"])
         self.assertTrue(panel.on_drop(None, task["id"], 0, 0, columns["done"], "done"))
@@ -1011,121 +1062,6 @@ class KanbanTest(unittest.TestCase):
         self.assertFalse(kanban.set_description(info, "missing", "x"))
         info["kanban"][0]["description"] = 42
         self.assertNotIn("description", kanban.tasks(info)[0])
-
-class SidebarViewsTest(unittest.TestCase):
-    def setUp(self):
-        self.dir = tempfile.mkdtemp(prefix="cmux-gtk-views-")
-        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
-        self.path = os.path.join(self.dir, "sidebars.json")
-
-    def test_create_edit_select_reorder_remove_and_persist(self):
-        from cmux_gtk import views
-        s = views.Sidebars(self.path)
-        self.assertEqual((s.views, s.errors), ([], []))
-        review = s.add("Review")
-        agents = s.add("  ", [views.new_block("agents")])
-        self.assertEqual(agents["name"], "View 2")
-        self.assertEqual(s.data["selected"], agents["id"])  # a new view is shown
-        block = {**views.new_block("workspaces"), "group": "status", "sort": "title", "fields": ["branch", "status"]}
-        self.assertEqual(s.update(review["id"], "Code review", [block, views.new_block("tasks")]), [])
-        self.assertTrue(s.move(agents["id"], -1))
-        self.assertFalse(s.move(agents["id"], -1))
-        s.select(review["id"])
-        s.save()
-
-        again = views.Sidebars(self.path)
-        self.assertEqual([v["name"] for v in again.views], ["View 2", "Code review"])
-        self.assertEqual(again.data["selected"], review["id"])
-        self.assertEqual(again.view(review["id"])["blocks"][0]["fields"], ["status", "branch"])  # canonical order
-        self.assertEqual(again.view(review["id"])["blocks"][0]["group"], "status")
-        again.remove(review["id"])
-        self.assertIsNone(again.data["selected"])  # back to the workspace list
-        again.select("no-such-view")
-        self.assertIsNone(again.data["selected"])
-
-    def test_invalid_config_is_reported_and_reset(self):
-        import json
-
-        from cmux_gtk import views
-        with open(self.path, "w") as f:
-            json.dump({"selected": "gone", "views": [
-                {"id": "a", "name": "Ok", "blocks": [{"type": "script", "code": "rm -rf ~"},
-                                                     {"type": "workspaces", "sort": "random", "fields": ["status", "secret"], "command": "x"}]},
-                {"id": "a", "name": ""}, "junk", {"name": "Bad blocks", "blocks": "nope"}]}, f)
-        s = views.Sidebars(self.path)
-        self.assertEqual([v["name"] for v in s.views], ["Ok", "View 2", "Bad blocks"])
-        self.assertEqual(len({v["id"] for v in s.views}), 3)
-        self.assertEqual(s.views[0]["blocks"], [{"type": "workspaces", "fields": ["status"], "group": "none", "filter": "all", "sort": "sidebar"}])
-        self.assertIsNone(s.data["selected"])
-        text = " | ".join(s.errors)
-        for expected in ("unknown block 'script'", "command", "sort 'random'", "unknown fields", "duplicate id", "not an object", "blocks is not a list"):
-            self.assertIn(expected, text)
-
-        with open(self.path, "w") as f:
-            f.write("{not json")
-        broken = views.Sidebars(self.path)
-        self.assertEqual(broken.views, [])
-        self.assertTrue(os.path.exists(self.path + ".invalid"))  # the person's text is kept, not overwritten
-        self.assertIn("could not read it", broken.errors[0])
-
-    def test_blocks_show_current_data_with_allowed_actions(self):
-        from cmux_gtk import views
-        workspaces = [
-            {"id": 7, "key": "k7", "order": 0, "title": "api", "status": "working", "branch": "main", "unread": 2,
-             "agents": [("claude", "blocked")], "tasks": [{"id": "t1", "title": "fix bug", "column": "doing"}]},
-            {"id": 8, "key": "k8", "order": 1, "title": "Docs", "status": "", "branch": "", "unread": 0, "agents": [],
-             "tasks": [{"id": "t2", "title": "add guide", "column": "todo"}, {"id": "t3", "title": "done thing", "column": "done"}]},
-        ]
-        rows = views.rows({**views.new_block("workspaces"), "sort": "title"}, workspaces)
-        self.assertEqual([(r["title"], r["action"]) for r in rows], [("api", ("select", 7)), ("Docs", ("select", 8))])
-        self.assertEqual(rows[0]["subtitle"], "Working · main · 2 unread · Needs input · 0/1 tasks done")
-        self.assertEqual(rows[1]["subtitle"], "1/2 tasks done")
-        unread_only = views.rows({**views.new_block("workspaces"), "filter": "unread", "fields": []}, workspaces)
-        self.assertEqual([(r["title"], r["subtitle"]) for r in unread_only], [("api", "")])
-        by_status = views.rows({**views.new_block("workspaces"), "group": "status"}, workspaces)
-        self.assertEqual([(r["kind"], r["title"]) for r in by_status], [("header", "Working"), ("item", "api"), ("header", "No Status"), ("item", "Docs")])
-        tasks = views.rows({**views.new_block("tasks"), "group": "column"}, workspaces)
-        self.assertEqual([r["title"] for r in tasks], ["To do", "add guide", "In progress", "fix bug", "Done", "done thing"])
-        self.assertEqual(tasks[3]["action"], ("task", 7))
-        self.assertEqual(views.rows({**views.new_block("tasks"), "filter": "done"}, workspaces)[0]["subtitle"], "Docs · Done")
-        agents = views.rows(views.new_block("agents"), workspaces)
-        self.assertEqual([(r["title"], r["subtitle"], r["action"]) for r in agents], [("Needs input", "api · claude", ("select", 7))])
-        status = views.rows(views.new_block("status"), workspaces)
-        self.assertEqual([(r["title"], r["subtitle"]) for r in status][:2], [("No Status", "1 workspace"), ("Todo", "0 workspaces")])
-        self.assertTrue(all(r.get("action") is None for r in status))
-
-    def test_switching_views_keeps_workspaces_and_runs_only_selection(self):
-        """Picking a view or a row never creates, closes or renames a workspace: it only selects one."""
-        from types import SimpleNamespace
-
-        from gi.repository import Gtk
-
-        from cmux_gtk import views
-        s = views.Sidebars(self.path)
-        view = s.add("Mine", [views.new_block("tasks")])
-        selected, shown = [], []
-        tree = {"workspaces": [{"id": 3, "key": "k3", "screens": []}]}
-        win = SimpleNamespace(tree=tree, state={"workspaces": {"k3": {"kanban": [{"id": "t", "title": "do it", "column": "todo"}]}}},
-                              tab_title=lambda t: "", agent_status=lambda t: None, workspace_title=lambda ws: "proj",
-                              meta=SimpleNamespace(summary=lambda ws: (None, None, None, [])), select_workspace=selected.append,
-                              show_right=shown.append, prompt=None, toast=self.fail)
-        win.app = SimpleNamespace(sidebars=s, get_windows=lambda: [win])
-        win.views_changed = lambda: bar.refresh()
-        stack = Gtk.Stack()
-        stack.add_named(Gtk.Label(), "workspaces")
-        bar = views.ViewsBar(win, stack)
-        self.assertEqual(stack.get_visible_child_name(), "view")
-        row = bar.list.get_row_at_index(1)
-        self.assertEqual(row.action, ("task", 3))
-        bar.run(row.action)
-        self.assertEqual((selected, shown), ([3], ["kanban"]))
-        bar.pick(None)
-        self.assertEqual(stack.get_visible_child_name(), "workspaces")
-        self.assertIsNone(views.Sidebars(self.path).data["selected"])  # the choice is saved
-        bar.pick(view["id"])
-        self.assertEqual(views.Sidebars(self.path).data["selected"], view["id"])
-        self.assertEqual(tree, {"workspaces": [{"id": 3, "key": "k3", "screens": []}]})
-
 
 if __name__ == "__main__":
     unittest.main()

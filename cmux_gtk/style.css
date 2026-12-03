@@ -3,10 +3,14 @@
 
 /* Sidebar: workspace cards; the active card gets a light accent tint and edge, not the Mac's solid fill. */
 .cmux-sidebar { background: transparent; }
-.cmux-sidebar row.workspace { border-radius: 8px; margin: 2px 6px; padding: 7px 9px; }
-.cmux-sidebar row.workspace:selected { background: alpha(var(--accent-bg-color), 0.18); box-shadow: inset 0 0 0 1px alpha(var(--accent-color), 0.4); }
-.cmux-sidebar row.workspace:selected:hover { background: alpha(var(--accent-bg-color), 0.24); }
-.cmux-sidebar row.workspace.drop-target { box-shadow: inset 0 0 0 2px var(--accent-color); }
+/* The row is only a slot: .ws-card inside it is drawn with G2 corners and its ring by sidebar.py (g2.py). */
+.cmux-sidebar row.workspace, .cmux-sidebar row.workspace:hover, .cmux-sidebar row.workspace:active,
+.cmux-sidebar row.workspace:selected { margin: 2px 6px; padding: 0; border-radius: 0; background: none; box-shadow: none; }
+.ws-card { padding: 7px 9px; }
+.cmux-sidebar row.workspace:hover .ws-card { background: alpha(currentColor, 0.07); }
+.cmux-sidebar row.workspace:selected .ws-card { background: alpha(var(--accent-bg-color), 0.18); }
+.cmux-sidebar row.workspace:selected:hover .ws-card { background: alpha(var(--accent-bg-color), 0.24); }
+.cmux-sidebar row.workspace.drop-target .ws-card { background: alpha(var(--accent-color), 0.12); }
 .workspace-title { font-weight: 700; }
 .meta { font-size: 0.82em; }
 .agent-state.blocked { color: @warning_color; font-weight: 600; }
@@ -67,14 +71,15 @@ row.workspace.group-header:hover .group-add { opacity: 0.8; }
 .checklist-item label { font-size: 0.95em; }
 
 /* Tasks board: columns side by side, cards dragged between them. */
-.kanban-column { padding: 6px; border-radius: 10px; background: alpha(@window_fg_color, 0.04); }
-.kanban-column:drop(active) { background: alpha(var(--accent-color), 0.15); box-shadow: inset 0 0 0 2px alpha(var(--accent-color), 0.6); }
+/* Kanban columns and cards: G2 corners and borders come from g2.py, so CSS keeps square corners and no shadow. */
+.kanban-column { padding: 6px; border-radius: 0; background: alpha(@window_fg_color, 0.04); }
+.kanban-column:drop(active) { background: alpha(var(--accent-color), 0.15); }
 .kanban-doing .heading { color: var(--accent-color); }
 .kanban-done .heading { color: @success_color; }
-.kanban-card { padding: 0; }
+.kanban-card { padding: 0; border-radius: 0; box-shadow: none; }
 .kanban-card.dragging { opacity: 0.4; }
 .kanban-done .kanban-card label { opacity: 0.7; }
-.kanban-stripe { border-radius: 6px 0 0 6px; }
+.kanban-stripe { border-radius: 0; }
 .status-chip.priority-urgent { background: alpha(#e5484d, 0.4); }
 .status-chip.priority-high { background: alpha(#f76b15, 0.35); }
 .status-chip.priority-medium { background: alpha(#ffc53d, 0.3); }
@@ -84,4 +89,4 @@ row.workspace.group-header:hover .group-add { opacity: 0.8; }
 .status-chip.tag-idea { background: alpha(#8e4ec6, 0.35); }
 .status-chip.tag-doubt { background: alpha(#8b8d98, 0.4); }
 .status-chip.tag-waiting { background: transparent; color: #ffb224; box-shadow: inset 0 0 0 1px #ffb224; }
-.kanban-card.waiting { border: 1px dashed alpha(#ffb224, 0.8); background: alpha(#ffb224, 0.06); }
+.kanban-card.waiting { background: alpha(#ffb224, 0.06); }
