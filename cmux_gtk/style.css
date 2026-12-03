@@ -1,23 +1,19 @@
 /* macOS system blue, which cmux uses for the active card, unread badges and attention rings (not the desktop's accent). */
 :root { --accent-bg-color: #0a84ff; --accent-color: #4aa3ff; --accent-fg-color: #ffffff; }
 
-/* Sidebar: workspace cards; the active card is filled with the accent color, as on macOS. */
+/* Sidebar: workspace cards; the active card gets a light accent tint and edge, not the Mac's solid fill. */
 .cmux-sidebar { background: transparent; }
 .cmux-sidebar row.workspace { border-radius: 8px; margin: 2px 6px; padding: 7px 9px; }
-.cmux-sidebar row.workspace:selected { background: var(--accent-bg-color); color: var(--accent-fg-color); }
-.cmux-sidebar row.workspace:selected .dim-label,
-.cmux-sidebar row.workspace:selected .meta { color: alpha(var(--accent-fg-color), 0.85); opacity: 1; }
-.cmux-sidebar row.workspace:selected .meta link { color: var(--accent-fg-color); }
+.cmux-sidebar row.workspace:selected { background: alpha(var(--accent-bg-color), 0.18); box-shadow: inset 0 0 0 1px alpha(var(--accent-color), 0.4); }
+.cmux-sidebar row.workspace:selected:hover { background: alpha(var(--accent-bg-color), 0.24); }
 .cmux-sidebar row.workspace.drop-target { box-shadow: inset 0 0 0 2px var(--accent-color); }
 .workspace-title { font-weight: 700; }
 .meta { font-size: 0.82em; }
 .agent-state.blocked { color: @warning_color; font-weight: 600; }
 .agent-state.done { color: @success_color; }
-row.workspace:selected .agent-state { color: var(--accent-fg-color); }
 
 .unread-badge { background: var(--accent-bg-color); color: var(--accent-fg-color); border-radius: 999px; min-width: 17px; min-height: 17px;
                 font-size: 0.72em; font-weight: 700; padding: 0 5px; }
-row.workspace:selected .unread-badge { background: var(--accent-fg-color); color: var(--accent-bg-color); }
 .unread-dot { color: var(--accent-color); font-size: 0.7em; }
 .bell-badge { background: var(--accent-bg-color); color: var(--accent-fg-color); border-radius: 999px; min-width: 14px; min-height: 14px;
               font-size: 0.62em; font-weight: 700; padding: 0 3px; margin: 2px; }
@@ -86,3 +82,6 @@ row.workspace.group-header:hover .group-add { opacity: 0.8; }
 .status-chip.tag-feature { background: alpha(#12a594, 0.35); }
 .status-chip.tag-bug { background: alpha(#d6409f, 0.35); }
 .status-chip.tag-idea { background: alpha(#8e4ec6, 0.35); }
+.status-chip.tag-doubt { background: alpha(#8b8d98, 0.4); }
+.status-chip.tag-waiting { background: transparent; color: #ffb224; box-shadow: inset 0 0 0 1px #ffb224; }
+.kanban-card.waiting { border: 1px dashed alpha(#ffb224, 0.8); background: alpha(#ffb224, 0.06); }

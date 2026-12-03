@@ -3,7 +3,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import socket
 import subprocess
 import uuid
@@ -19,7 +18,7 @@ from .feed import FeedPanel
 from .files import FilesPanel
 from .kanban import KanbanPanel
 from .metadata import Metadata, git_info
-from .notifications import NotificationCenter, NotificationsPopover
+from .notifications import NotificationCenter, NotificationsPopover, play_sound
 from .palette import BUILTINS, CommandPalette, custom_actions, custom_commands, group_config, user_config
 from .screens import ScreenView, ancestors, layout_shape, leaves, splits  # noqa: F401  (tests import these here)
 from .search import SearchPanel
@@ -38,7 +37,8 @@ LOCAL_ACTIONS = {"settings", "new-window", "quit", "about", "toggle-sidebar", "r
 # Context-menu actions that take the workspace or surface id they act on.
 TARGET_ACTIONS = ["ws-rename", "ws-clear-name", "ws-describe", "ws-clear-description", "ws-read", "ws-move-up",
                   "ws-move-down", "ws-close", "tab-rename", "tab-close", "tab-close-others", "tab-new-workspace",
-                  "ws-pin", "ws-group-new", "ws-ungroup", "ws-custom-color", "ws-done", "ws-add-check", "ws-clear-checks"]
+                  "ws-pin", "ws-group-new", "ws-ungroup", "ws-custom-color", "ws-done", "ws-add-check", "ws-clear-checks",
+                  "tab-pin", "ws-set-root"]
 STATUSES = [("", "No Status"), ("todo", "Todo"), ("working", "Working"), ("review", "In Review"), ("done", "Done")]
 # Group header actions take the group id.
 GROUP_ACTIONS = ["group-rename", "group-pin", "group-ungroup", "group-delete", "group-new-workspace", "group-edit-config"]
@@ -77,6 +77,10 @@ class Window(Adw.ApplicationWindow):
         super().__init__(application=app, title="cmux", default_width=1320, default_height=840)
         self.app, self.session, self.path, self.settings = app, session, path, app.settings
         self.state = state_file(session)
+        self.state_reload = 0
+        # `cmux-gtk tasks` (and an agent) edits the state file from outside; follow it so the board updates live.
+        self.state_monitor = Gio.File.new_for_path(self.state.path).monitor_file(Gio.FileMonitorFlags.NONE, None)
+        self.state_monitor.connect("changed", self.on_state_file)
         self.surfaces, self.rows, self.row_order = {}, {}, []
         self.dock_focused = None  # the Dock pane holding keyboard focus, if any
         self.agents, self.titles = {}, {}
@@ -317,14 +321,15 @@ class Window(Adw.ApplicationWindow):
         self.notifications.add(ev, loc and ws_key(loc[0]))
         if surface is not None and surface == self.focused and self.is_active():
             self.notifications.mark_surface_read(surface)
-        elif self.settings["notification_sound"] and shutil.which("canberra-gtk-play"):
-            Gio.Subprocess.new(["canberra-gtk-play", "-i", "message-new-instant", "-d", "cmux"], Gio.SubprocessFlags.NONE)
-        elif self.settings["desktop_notifications"] and not self.is_active():
-            note = Gio.Notification.new(ev.get("title") or "cmux")
-            if ev.get("body"):
-                note.set_body(ev["body"])
-            note.set_default_action_and_target("app.open-notification", GLib.Variant("(sx)", (self.session, ev["notification"])))
-            self.app.send_notification(f"cmux-{self.session}-{ev['notification']}", note)
+        else:  # sound and pop-up are separate choices; sound only is the desktop switch off
+            if self.settings["notification_sound"]:
+                play_sound()
+            if self.settings["desktop_notifications"] and not self.is_active():
+                note = Gio.Notification.new(ev.get("title") or "cmux")
+                if ev.get("body"):
+                    note.set_body(ev["body"])
+                note.set_default_action_and_target("app.open-notification", GLib.Variant("(sx)", (self.session, ev["notification"])))
+                self.app.send_notification(f"cmux-{self.session}-{ev['notification']}", note)
         self.refresh()
 
     def on_notifications_changed(self):
@@ -471,6 +476,10 @@ class Window(Adw.ApplicationWindow):
             widget = self.surfaces.pop(surface)
             detach(widget)
             widget.close()
+        terminals = {t.get("terminal_id") for w in workspaces for _p, t in tabs_of(w)}
+        if any(t not in terminals for t in self.state.get("pinned_tabs", [])):  # pins of closed terminals
+            self.state["pinned_tabs"] = [t for t in self.state["pinned_tabs"] if t in terminals]
+            self.save_state()
         keys = {t.get("tab_resource_id") for w in workspaces for _p, t in tabs_of(w)}
         stale = [k for k in self.state["browser_urls"] if k not in keys]
         for key in stale:
@@ -551,7 +560,7 @@ class Window(Adw.ApplicationWindow):
             self.status("No workspaces", "Create one with the + button or Ctrl+Shift+N.", ("New Workspace", self.act_new_workspace))
         else:
             self.status("Empty workspace", "This workspace has no terminals.", ("New Terminal", lambda: self.ctl.call(
-                "apply-layout", workspace=ws["id"], layout={"type": "leaf", **({"cwd": c} if (c := self.meta.summary(ws)[0]) else {})})))
+                "apply-layout", workspace=ws["id"], layout={"type": "leaf", **({"cwd": c} if (c := self.workspace_root(ws) or self.meta.summary(ws)[0]) else {})})))
 
     def toast(self, text):
         self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(text, -1), timeout=3))
@@ -625,6 +634,33 @@ class Window(Adw.ApplicationWindow):
                 self.files_panel.start(self.project_root())
             elif mode == "kanban":
                 self.kanban_panel.refresh()
+
+    def on_state_file(self, *_):
+        if not self.state_reload:  # one reload per burst of events: a save is a write, a rename and a hint
+            self.state_reload = GLib.timeout_add(120, self.reload_tasks)
+
+    def reload_tasks(self):
+        """Take the boards from the state file; everything else in it is this window's own and stays."""
+        self.state_reload = 0
+        if self.closed:
+            return GLib.SOURCE_REMOVE
+        try:
+            with open(self.state.path, encoding="utf-8") as f:
+                disk = json.load(f)["workspaces"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return GLib.SOURCE_REMOVE
+        mine, changed = self.state["workspaces"], False
+        for key, info in disk.items():
+            board = info.get("kanban") if isinstance(info, dict) else None
+            if mine.get(key, {}).get("kanban") != board:
+                changed = True
+                if board is None:
+                    mine[key].pop("kanban")
+                else:
+                    mine.setdefault(key, {})["kanban"] = board
+        if changed:
+            self.views_changed()
+        return GLib.SOURCE_REMOVE
 
     def views_changed(self):
         """Sidebar views or tasks changed (here or in another window): redraw what shows them."""
@@ -930,6 +966,7 @@ class Window(Adw.ApplicationWindow):
             status.append_item(menu_item(("✓ " if (info.get("status") or "") == value else "") + label, "ws-status", GLib.Variant("(xs)", (ident, value))))
         more.append_submenu("Status", status)
         more.append_item(menu_item("Mark Workspace as Done", "ws-done", ident))
+        more.append_item(menu_item("Open New Terminals in the Current Folder", "ws-set-root", ident))
         more.append_item(menu_item("Add Checklist Item…", "ws-add-check", ident))
         if any(item.get("done") for item in info.get("checklist") or []):
             more.append_item(menu_item("Clear Completed Checklist Items", "ws-clear-checks", ident))
@@ -977,6 +1014,9 @@ class Window(Adw.ApplicationWindow):
         menu, first, second = Gio.Menu(), Gio.Menu(), Gio.Menu()
         for label, action in (("Rename Tab…", "tab-rename"), ("Move Tab to New Workspace", "tab-new-workspace")):
             first.append_item(menu_item(label, action, surface))
+        loc = locate(self.tree, surface)
+        if loc and loc[2]["kind"] == "pty":
+            first.append_item(menu_item("Unpin Tab" if self.tab_pinned(loc[2]) else "Pin Tab", "tab-pin", surface))
         for label, action in (("Close Tab", "tab-close"), ("Close Other Tabs", "tab-close-others")):
             second.append_item(menu_item(label, action, surface))
         menu.append_section(None, first)
@@ -1158,14 +1198,14 @@ class Window(Adw.ApplicationWindow):
         """A new tab starts at the size of the tab it sits behind, so the shell's first prompt is drawn for that grid.
         `command` is typed into it once it starts."""
         params = {"pane": pane}
-        cwd = self.meta.cwd.get(self.focused)
+        ws = self.active_ws()
+        cwd = (ws and self.workspace_root(ws)) or self.meta.cwd.get(self.focused)
         if cwd:
             params["cwd"] = cwd
         shown = current_tab(self.pane_data(pane))
         widget = shown and self.surfaces.get(shown["surface"])
         if isinstance(widget, Term) and widget.size:
             params["cols"], params["rows"] = widget.size
-        ws = self.active_ws()
         self.ctl.call("new-tab", lambda msg: self.bootstrap(msg, ws, command), **params)
 
     def bootstrap(self, msg, ws, command=None):
@@ -1188,6 +1228,11 @@ class Window(Adw.ApplicationWindow):
         shown = current_tab(data)
         if shown is None or len(data.get("tabs", [])) < 2:
             ws = self.active_ws()
+            root = ws and self.workspace_root(ws)
+            if root and shown is not None and self.meta.cwd.get(shown["surface"]) != root:
+                # `split` has no cwd and starts in the pane's directory: replace that starter with a terminal in the root
+                return self.ctl.call("split", lambda msg: self.fill_new_pane(msg, lambda new, done: self.ctl.call(
+                    "new-tab", lambda r: (self.bootstrap(r, ws), done(r)), pane=new, cwd=root)), pane=pane, dir=direction)
             return self.ctl.call("split", lambda msg: self.bootstrap(msg, ws), pane=pane, dir=direction)
         self.ctl.call("split", lambda msg: self.fill_new_pane(msg, lambda new, done: self.move_tab(shown["surface"], new, done)),
                       pane=pane, dir=direction)
@@ -1202,6 +1247,8 @@ class Window(Adw.ApplicationWindow):
         terminal running unseen. Uses a fresh listing when the tab is newer than this window's tree.
         `remember` keeps it for Reopen Last Closed; tabs the app opened only for a moment pass False."""
         def close(tab, tree):
+            if remember and self.tab_pinned(tab):  # only the person closes tabs with remember; a pinned one stays
+                return self.toast(f"“{self.tab_title(tab)}” is pinned: unpin it to close it")
             if remember:
                 history.remember_tab(self, tab)
             self.close_tab(tab, tree)
@@ -1233,6 +1280,8 @@ class Window(Adw.ApplicationWindow):
     def close_workspace(self, ident, done=None, remember=True):
         """close-workspace keeps its terminals running unplaced; end them first, then remove the workspace."""
         ws = self.ws_by_id(ident)
+        if ws and remember and any(self.tab_pinned(t) for _p, t in tabs_of(ws)):
+            return self.toast(f"“{self.workspace_title(ws)}” has pinned tabs: unpin them to close it")
         if ws and remember:
             history.remember_workspace(self, ws)
         for _pane, tab in tabs_of(ws) if ws else []:
@@ -1267,7 +1316,7 @@ class Window(Adw.ApplicationWindow):
     def on_tab_close_others(self, surface):
         loc = locate(self.tree, surface)
         for tab in loc[1].get("tabs", []) if loc else []:
-            if tab["surface"] != surface:
+            if tab["surface"] != surface and not self.tab_pinned(tab):
                 self.close_surface(tab["surface"])
 
     def on_tab_new_workspace(self, surface):
@@ -1275,6 +1324,44 @@ class Window(Adw.ApplicationWindow):
 
     def move_tab(self, surface, pane, done=None):
         self.ctl.call("move-tab", done, surface=surface, pane=pane, index=0)
+
+    def tab_pinned(self, tab):
+        return bool(tab.get("terminal_id")) and tab["terminal_id"] in self.state.get("pinned_tabs", [])
+
+    def on_tab_pin(self, surface):
+        """A pinned terminal tab is not closed by Close Tab, Close Other Tabs or Close Workspace, and the server
+        never closes it for idleness (its idle-close policy is cleared)."""
+        loc = locate(self.tree, surface)
+        if not loc or not loc[2].get("terminal_id"):
+            return
+        pinned, ident = self.state.setdefault("pinned_tabs", []), loc[2]["terminal_id"]
+        if ident in pinned:
+            pinned.remove(ident)
+        else:
+            pinned.append(ident)
+            self.ctl.call("set-terminal-idle-policy", surface=surface, idle_close_seconds=None)
+        self.save_state()
+        self.queue_render()
+
+    def workspace_root(self, ws):
+        """The folder the workspace started in, where its new terminals open; None until one of its terminals reported."""
+        root = self.state["workspaces"].get(ws_key(ws), {}).get("root")
+        return root if root and os.path.isdir(root) else None
+
+    def note_root(self, surface, cwd):
+        """The first directory a workspace's terminal reports is where the workspace started."""
+        loc = cwd and locate(self.tree, surface)
+        if loc and not self.workspace_root(loc[0]):
+            self.workspace_info(ws_key(loc[0]))["root"] = cwd
+            self.save_state()
+
+    def on_ws_set_root(self, ident):
+        ws = self.ws_by_id(ident)
+        cwd = ws and self.meta.summary(ws)[0]
+        if cwd:
+            self.workspace_info(ws_key(ws))["root"] = cwd
+            self.save_state()
+            self.toast(f"New terminals open in {short_path(cwd)}")
 
     # Actions -------------------------------------------------------------
 
@@ -1961,6 +2048,7 @@ class Window(Adw.ApplicationWindow):
 
     def on_close_request(self, _window):
         self.closed = True
+        self.state_monitor.cancel()
         if self.ctl:
             self.ctl.close()
         self.app.on_window_closed(self)
