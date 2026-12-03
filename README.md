@@ -70,6 +70,9 @@ single-instance identity.
 
 - Sidebar cards: unread count, agent state (working, needs input, done), latest notification, description, linked PR,
   listening ports, branch • directory, color. Drag to reorder; drop a tab on a card to move it there; right-click menu.
+- Workspace cards and the Tasks board's columns and cards have G2 corners: superellipse corners whose curvature
+  starts at zero on each edge and changes continuously, drawn by `cmux_gtk/g2.py` (CSS `border-radius` can only
+  draw circular arcs, which are G1). The selected and drop rings, and the Waiting dash, follow the same outline.
 - Workspace status (Todo, Working, In Review, Done) and a checklist on the card; Mark as Done; any color through
   Choose Custom Color. Ctrl+click selects several cards; New Group from Selection groups them.
 - Pinned workspaces stay on top. Workspace groups are collapsible sections headed by their anchor workspace, with a
@@ -117,22 +120,6 @@ single-instance identity.
     `add TITLE [--column C] [--priority P] [--tags a,b] [--description T]` (prints the id), `update ID [--title]
     [--column] [--priority none|urgent|high|medium|low] [--tags a,b|""] [--description]`, `move ID COLUMN`, `delete ID`;
     an id may be a unique prefix. Columns: todo, doing, done. Tags: feature, bug, idea, doubt, waiting.
-- Sidebar views: tabs above the left sidebar. Workspaces is the standard list; `+` adds a named view and its ⋮ menu
-  edits, renames, moves left or right, or deletes it. The selected view and the order are kept across restarts, and
-  switching views never creates, closes or renames a workspace. Edit View… composes a view from these blocks, shown
-  top to bottom with current data:
-
-  | Block | Fields | Group | Filter | Sort |
-  | --- | --- | --- | --- | --- |
-  | Workspaces | status, branch, unread, agent, tasks | none, status | all, unread, with agents, a status | sidebar order, title, status, unread |
-  | Status Summary | — | — | — | — |
-  | Tasks (every workspace) | workspace, column | none, workspace, column | all, a column | board order, title |
-  | Agent Activity | workspace, tab | none, workspace | all, working, needs input, done | sidebar order, state |
-
-  Selecting a row selects its workspace; a task row also opens the Tasks board. Views are saved in
-  `~/.config/cmux-gtk/sidebars.json` (`version`, `selected`, `views` with `id`, `name` and `blocks`). Unknown blocks,
-  keys and values are dropped with a message, and a file that does not parse is kept as `sidebars.json.invalid`.
-  Views run no code and have no commands, file or network access; layout is the block list, nothing freer.
 - Closing a tab ends its terminal, as on macOS. Reopen Last Closed brings back the tab, browser or workspace in the
   same place; Terminals Without a Tab lists terminals the server still runs unseen and puts them back into a tab.
 - `cmux.json` (project `cmux.json` or `.cmux/cmux.json`, and `~/.config/cmux/cmux.json`): `command` entries,
@@ -171,7 +158,7 @@ Mac ⌘ is Ctrl+Shift (plain Ctrl keys belong to the terminal), ⌘⇧ is Ctrl+S
 ## Not ported
 
 Services the Mac app gets from cmux Cloud or Apple platforms: Cloud workspaces and machines, iOS pairing and the iOS
-simulator, account and billing, agent chat. The Mac's custom sidebars written in a SwiftUI format (sidebar views above are the Linux way). Resuming agent sessions
+simulator, account and billing, agent chat. The Mac's custom sidebars written in a SwiftUI format. Resuming agent sessions
 (Claude Code, Codex) after a restart. Codex, OpenCode and the YAML/TOML-configured agents (Hermes, Kimi, Kiro) have no
 Feed bridge here; SF Symbol icons in `cmux.json` are ignored.
 

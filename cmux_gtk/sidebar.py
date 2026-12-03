@@ -7,6 +7,7 @@ from gi.repository.GLib import markup_escape_text as esc
 
 from . import theme
 from .conn import tabs_of, unread, ws_key
+from .g2 import G2Bin, rgba
 from .panes import drag_source, drop_target, parse_payload, payload
 
 COLORS = {"Red": "#e5484d", "Orange": "#f76b15", "Yellow": "#ffc53d", "Green": "#30a46c", "Teal": "#12a594",
@@ -52,6 +53,8 @@ def short_path(path):
     return "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
 
 
+ACCENT, SELECTED_RING = rgba("#4aa3ff"), rgba("rgba(74, 163, 255, 0.4)")  # style.css --accent-color
+
 def show(label, text, markup=False):
     (label.set_markup if markup else label.set_label)(text or "")
     label.set_visible(bool(text))
@@ -92,15 +95,23 @@ class WorkspaceRow(Gtk.ListBoxRow):
         body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
         for widget in (top, self.notice, self.description, self.checklist, self.pr, self.ports, self.location):
             body.append(widget)
-        outer = Gtk.Box(spacing=8)
+        outer = Gtk.Box(spacing=8, css_classes=["ws-card"])
         outer.append(self.stripe)
         outer.append(body)
-        self.set_child(outer)
+        # The card is drawn inside the row with G2 corners (g2.py): the row's own CSS background can only be circular.
+        self.frame = G2Bin(outer, 8, self.ring)
+        self.set_child(self.frame)
+        self.connect("state-flags-changed", lambda *_: self.frame.queue_draw())
         menu = Gtk.GestureClick(button=3)
         menu.connect("pressed", lambda _g, _n, x, y: win.workspace_menu(self, x, y))
         self.add_controller(menu)
         drag_source(self, payload("ws", win.session, ws_id))
         drop_target(self, self.on_drop)
+
+    def ring(self):
+        if self.has_css_class("drop-target"):
+            return ACCENT, 2, None
+        return (SELECTED_RING, 1, None) if self.is_selected() else None
 
     def on_drop(self, value, _x, y):
         kind, ident = parse_payload(value, self.win.session) or (None, None)
