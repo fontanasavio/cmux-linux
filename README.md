@@ -110,15 +110,17 @@ single-instance identity.
   - Files: the repository's file tree; a file opens in `$VISUAL`/`$EDITOR`, right-click inserts or copies its path.
   - Find: text search of the focused terminal's repository (ripgrep, else git grep or grep); a result opens at its
     line in `$VISUAL`/`$EDITOR`.
-  - Tasks (the ☑ button beside the bell, or Show Tasks in the palette; the button toggles it), its own panel without the other tabs: the current workspace's board with To do, In progress and Done side by side. `+` adds a task
-    to a column; drag a card to another column or place, or use its ⋮ menu (Edit, Description… (plain text, shown under the title), Move to…, Priority: Urgent/High/Medium/Low in the workspace red/orange/yellow/blue, Tag: Feature/Bug/Idea/Doubt in teal/pink/purple/gray, and Waiting (on someone's answer) as an amber outline with a dashed card, Move Up/Down, Delete),
-    which also works from the keyboard. Tasks are kept in this window's session state under the workspace's durable
+  - Tasks (the ☑ button beside the bell, or Show Tasks in the palette; the button toggles it), its own panel without the other tabs: the current workspace's board, as three columns (To do, In progress, Done) or as a list, chosen with the two buttons in its header and remembered. The 📌 pin beside the title locks the panel's width: while it is on, the divider cannot be dragged (other right-sidebar tabs still resize). `+` adds a task
+    to a column. Every card has a number (`#1`, `#2`, … in order of creation) and the date and time it was made, and a column lists its cards oldest first, so the order is the order of creation (there is no manual reordering). Drag a card to another column or section to change its status, or use its ⋮ menu (Edit, Description… (plain text, shown under the title), Move to…, Priority: Urgent/High/Medium/Low in the workspace red/orange/yellow/blue, Tag: Feature/Bug/Idea/Doubt in teal/pink/purple/gray, Waiting (on someone's answer) as an amber outline with a dashed card, Clear Result, Delete),
+    which also works from the keyboard. The 👁 button beside ⋮ (or Enter on a focused card) opens the whole card in a popover: number, name, date, time, status and the full description; its close button or a click outside closes it. A Waiting card has ✓ OK and ✗ Failed buttons: OK moves it to Done, Failed back to In progress; either way it stops waiting and keeps an OK or Failed chip (Resolve in the ⋮ menu does the same).
+    The list view shows To do, In progress and Done as sections (click a header to fold it; Done starts folded) with a filter bar (text, `#number`, tag, priority) and G2 rows with the same chips, date and a one-line description. Cards made before dates existed are numbered by their stored order and sort first. Tasks are kept in this window's session state under the workspace's durable
     key, separate from its status and checklist, and stay local: nothing is synced.
     `cmux-gtk tasks` reads and changes the board from a terminal or an agent (Codex, Claude Code), and the open window
     follows the change at once, by watching the session state file. Inside a cmux terminal it acts on that terminal's
-    workspace; elsewhere pass `-w <name|ws_id|key>` (and `--session`). `list [--json] [--column C]`,
+    workspace; elsewhere pass `-w <name|ws_id|key>` (and `--session`). `list [--json] [--column C]` (oldest first, with number, date and result),
     `add TITLE [--column C] [--priority P] [--tags a,b] [--description T]` (prints the id), `update ID [--title]
-    [--column] [--priority none|urgent|high|medium|low] [--tags a,b|""] [--description]`, `move ID COLUMN`, `delete ID`;
+    [--column] [--priority none|urgent|high|medium|low] [--tags a,b|""] [--description]`, `move ID COLUMN`,
+    `resolve ID ok|failed` (answers a Waiting task: ok moves it to done, failed back to doing), `delete ID`;
     an id may be a unique prefix. Columns: todo, doing, done. Tags: feature, bug, idea, doubt, waiting.
 - Closing a tab ends its terminal, as on macOS. Reopen Last Closed brings back the tab, browser or workspace in the
   same place; Terminals Without a Tab lists terminals the server still runs unseen and puts them back into a tab.

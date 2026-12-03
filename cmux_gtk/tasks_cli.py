@@ -70,6 +70,8 @@ def apply(info, task, args):
         kanban.set_priority(info, task["id"], level)  # argparse already limited the choices
     if getattr(args, "tags", None) is not None:
         tags = parse_tags(args.tags)
+        if "waiting" in tags and "waiting" not in task.get("tags", []):
+            task.pop("result", None)  # waiting again: the last answer no longer applies
         if tags:
             task["tags"] = tags
         else:
@@ -103,7 +105,8 @@ def run(args):
 
 
 def show(task):
-    return {k: task[k] for k in ("id", "title", "column", "priority", "tags", "description") if k in task}
+    return {k: task[k] for k in ("id", "number", "title", "column", "created_at", "priority", "tags", "result", "description")
+            if k in task}
 
 
 def do_list(info, args):
@@ -112,10 +115,11 @@ def do_list(info, args):
         return json.dumps([show(t) for t in tasks], ensure_ascii=False, indent=1)
     lines = []
     for col, label in kanban.COLUMNS:
-        rows = [t for t in tasks if t["column"] == col]
+        rows = [t for t in kanban.column(info, col) if t in tasks]  # oldest first, as on the board
         if rows:
             lines.append(f"{label}:")
-            lines += [f"  {t['id']}  {t['title']}" + "".join(f" [{x}]" for x in [t.get("priority"), *t.get("tags", [])] if x)
+            lines += [f"  {t['id']}  #{t['number']}  {t['title']}"
+                      + "".join(f" [{x}]" for x in [t.get("priority"), *t.get("tags", []), t.get("result") and f"result: {t['result']}"] if x)
                       for t in rows]
     return "\n".join(lines) or "(no tasks)"
 
@@ -130,6 +134,13 @@ def do_add(info, args):
 
 def do_update(info, args):
     apply(info, find_task(info, args.id), args)
+    return "ok"
+
+
+def do_resolve(info, args):
+    task = find_task(info, args.id)
+    if not kanban.resolve(info, task["id"], args.result):
+        sys.exit(f"cmux tasks: task {task['id']} is not tagged waiting, so it has no answer to record")
     return "ok"
 
 
@@ -174,6 +185,10 @@ def parser():
     s.add_argument("--column", choices=cols)
     fields(s)
     s.set_defaults(verb_run=do_update)
+    s = sub.add_parser("resolve", parents=[common], help="answer a waiting task: ok moves it to done, failed back to doing")
+    s.add_argument("id")
+    s.add_argument("result", choices=kanban.RESULT_IDS)
+    s.set_defaults(verb_run=do_resolve)
     s = sub.add_parser("move", parents=[common], help="move a task to a column")
     s.add_argument("id")
     s.add_argument("column", choices=cols)

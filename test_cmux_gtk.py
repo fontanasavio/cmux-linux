@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import unittest
 import unittest.mock
+from datetime import datetime
 
 from gi.repository import GLib
 
@@ -774,12 +775,12 @@ class WorkspaceCardsTest(unittest.TestCase):
         self.assertTrue(kanban.toggle_tag(info, task["id"], "waiting"))
         self.assertTrue(kanban.toggle_tag(info, task["id"], "bug"))
         self.assertEqual(kanban.find(info, task["id"])["tags"], ["bug", "waiting"])
-        panel = kanban.KanbanPanel(SimpleNamespace())
-        frame = panel.card(task, 0, 1)  # the G2 frame around the card carries the task and draws its border
+        panel = kanban.KanbanPanel(SimpleNamespace(settings={}, workspace_info=lambda key: info))
+        frame = panel.card(task)  # the G2 frame around the card carries the task and draws its border
         self.assertEqual((frame.task_id, frame.border()[1:]), (task["id"], (1, [4, 3])))
         self.assertIn("waiting", frame.get_child().get_css_classes())
         kanban.toggle_tag(info, task["id"], "waiting")
-        frame = panel.card(task, 0, 1)
+        frame = panel.card(task)
         self.assertNotIn("waiting", frame.get_child().get_css_classes())
         self.assertIsNone(frame.border()[2])  # a solid hairline
 
@@ -860,11 +861,29 @@ class TasksCliTest(unittest.TestCase):
         self.call("update", ident[:4], "--title", "fix [detached]", "--priority", "none")
         self.call("move", ident, "doing")
         listed = json.loads(self.call("list", "--json"))
-        self.assertEqual(listed, [{"id": ident, "title": "fix [detached]", "column": "doing", "tags": ["bug"], "description": "why"}])
+        created = listed[0].pop("created_at")
+        self.assertEqual(datetime.fromisoformat(created).tzinfo is not None, True)
+        self.assertEqual(listed, [{"id": ident, "number": 1, "title": "fix [detached]", "column": "doing", "tags": ["bug"],
+                                   "description": "why"}])
         state = self.store.state_file("main")
         self.assertEqual([t["title"] for t in state["workspaces"]["k-other"]["kanban"]], ["elsewhere"])
         self.call("delete", ident)
         self.assertEqual(self.call("list"), "(no tasks)")
+
+    def test_an_agent_answers_a_waiting_card(self):
+        ident = self.call("add", "wait for QA", "--tags", "waiting,bug", "--column", "doing")
+        self.assertIn("#1", self.call("list"))
+        self.assertEqual(self.call("resolve", ident[:4], "failed"), "ok")
+        card = json.loads(self.call("list", "--json"))[0]
+        self.assertEqual((card["column"], card["tags"], card["result"]), ("doing", ["bug"], "failed"))
+        self.assertIn("result: failed", self.call("list"))
+        with self.assertRaises(SystemExit) as raised:  # no longer waiting: nothing to answer
+            self.call("resolve", ident, "ok")
+        self.assertIn("not tagged waiting", str(raised.exception))
+        self.call("update", ident, "--tags", "bug,waiting")
+        self.assertNotIn("result", json.loads(self.call("list", "--json"))[0])  # waiting again clears the old answer
+        self.call("resolve", ident, "ok")
+        self.assertEqual(json.loads(self.call("list", "--json", "--column", "done"))[0]["result"], "ok")
 
     def test_bad_input_exits_without_touching_the_board(self):
         for argv in (["add", "x", "--tags", "nope"], ["update", "zzz", "--title", "x"], ["add", "  "], ["list", "-w", "missing"]):
@@ -934,14 +953,10 @@ class KanbanTest(unittest.TestCase):
         one, two, three = (kanban.add(info, t)["id"] for t in ("one", "two", "three"))
         self.assertTrue(kanban.edit(info, two, " two! "))
         self.assertFalse(kanban.edit(info, two, ""))
-        self.assertTrue(kanban.move(info, three, "todo", 0))
-        self.assertEqual([t["title"] for t in kanban.column(info, "todo")], ["three", "one", "two!"])
-        self.assertTrue(kanban.move(info, one, "done"))
-        self.assertTrue(kanban.move(info, two, "done", 0))
-        self.assertEqual([t["title"] for t in kanban.column(info, "done")], ["two!", "one"])
-        self.assertTrue(kanban.step(info, one, -1))
+        self.assertEqual([t["title"] for t in kanban.column(info, "todo")], ["one", "two!", "three"])
+        self.assertTrue(kanban.move(info, two, "done"))
+        self.assertTrue(kanban.move(info, one, "done"))  # moved later, still listed by creation time
         self.assertEqual([t["title"] for t in kanban.column(info, "done")], ["one", "two!"])
-        self.assertFalse(kanban.step(info, one, -1))  # already first
         self.assertFalse(kanban.move(info, one, "nowhere"))
         self.assertTrue(kanban.delete(info, three))
         self.assertFalse(kanban.delete(info, three))
@@ -950,8 +965,50 @@ class KanbanTest(unittest.TestCase):
     def test_malformed_tasks_are_dropped(self):
         from cmux_gtk import kanban
         info = {"kanban": [{"id": "x", "title": "ok", "column": "doing"}, {"title": "no id"}, "junk", {"id": "y", "title": "t", "column": "later"}]}
-        self.assertEqual(kanban.tasks(info), [{"id": "x", "title": "ok", "column": "doing"}])
+        self.assertEqual(kanban.tasks(info), [{"id": "x", "title": "ok", "column": "doing", "number": 1}])
         self.assertEqual(kanban.tasks({"kanban": 3}), [])
+
+    def test_cards_are_numbered_and_listed_oldest_first(self):
+        """Each card gets the next number and the time it was made; older cards list above newer ones, and a card
+        from before dates existed is the oldest."""
+        from cmux_gtk import kanban
+        info = {"kanban": [{"id": "old2", "title": "old two", "column": "todo", "number": 2},
+                           {"id": "old1", "title": "old one", "column": "todo"},
+                           {"id": "bad", "title": "bad time", "column": "todo", "created_at": "yesterday", "number": 9}]}
+        new = kanban.add(info, "new")
+        self.assertEqual(new["number"], 11)  # the card without a number took 10, after the highest stored one
+        self.assertEqual(kanban.when(new).tzinfo is not None, True)
+        self.assertEqual(len(new["created_at"]), len("2026-12-02T17:20:11-03:00"))
+        later = kanban.add(info, "later")
+        later["created_at"] = "2026-06-01T09:30:00-03:00"
+        new["created_at"] = "2026-03-01T09:30:00-03:00"
+        self.assertEqual([t["title"] for t in kanban.column(info, "todo")],
+                         ["old two", "bad time", "old one", "new", "later"])  # undated by number, then by time
+        info["kanban"][0]["created_at"] = "2026-12-24T18:05:00-03:00"
+        self.assertEqual((kanban.date_text(info["kanban"][0]), kanban.time_text(info["kanban"][0])), ("24/12/2026", "18:05"))
+        self.assertEqual(kanban.column(info, "todo")[-1]["title"], "old two")  # now the newest
+        self.assertEqual(kanban.date_text({"created_at": None}), None)
+        by_title = {t["title"]: t["number"] for t in kanban.tasks(info)}
+        self.assertEqual(by_title, {"old two": 2, "old one": 10, "bad time": 9, "new": 11, "later": 12})
+
+    def test_a_waiting_card_is_answered_ok_or_failed(self):
+        from cmux_gtk import kanban
+        info = {}
+        task = kanban.add(info, "wait for review", "doing")
+        self.assertFalse(kanban.resolve(info, task["id"], "ok"))  # not waiting: nothing to answer
+        kanban.toggle_tag(info, task["id"], "bug")
+        kanban.toggle_tag(info, task["id"], "waiting")
+        self.assertFalse(kanban.resolve(info, task["id"], "maybe"))
+        self.assertTrue(kanban.resolve(info, task["id"], "ok"))
+        self.assertEqual((task["column"], task["tags"], task["result"]), ("done", ["bug"], "ok"))
+        kanban.toggle_tag(info, task["id"], "waiting")  # waiting again drops the old answer
+        self.assertNotIn("result", task)
+        self.assertTrue(kanban.resolve(info, task["id"], "failed"))
+        self.assertEqual((task["column"], task["result"]), ("doing", "failed"))
+        self.assertTrue(kanban.clear_result(info, task["id"]))
+        self.assertFalse(kanban.clear_result(info, task["id"]))
+        task["result"] = "great"  # a hand edit
+        self.assertNotIn("result", kanban.tasks(info)[0])
 
     def test_board_follows_the_active_workspace(self):
         """Switching workspaces shows the other workspace's tasks, never a mix."""
@@ -963,7 +1020,7 @@ class KanbanTest(unittest.TestCase):
         current = {"ws": {"id": 1, "key": "k1"}}
         win = SimpleNamespace(state=state, active_ws=lambda: current["ws"], workspace_title=lambda ws: ws["key"],
                               workspace_info=lambda key: state["workspaces"].setdefault(key, {}), save_state=lambda: None,
-                              tasks_changed=lambda: None)
+                              tasks_changed=lambda: None, settings={})
         panel = kanban.KanbanPanel(win)
 
         def titles():
@@ -1001,21 +1058,135 @@ class KanbanTest(unittest.TestCase):
         kanban.add(info, "already doing", "doing")
         win = SimpleNamespace(state=state, active_ws=lambda: {"id": 1, "key": "k1"}, workspace_title=lambda ws: "W",
                               workspace_info=lambda key: state["workspaces"].setdefault(key, {}),
-                              save_state=lambda: saved.append(1), tasks_changed=lambda: None)
+                              save_state=lambda: saved.append(1), tasks_changed=lambda: None, settings={})
         panel = kanban.KanbanPanel(win)
         panel.refresh()
-        columns = {}
-        box = panel.columns.get_first_child()
-        for col in kanban.COLUMN_IDS:
-            columns[col], box = box.get_child().get_last_child(), box.get_next_sibling()  # G2 frame > column > cards
-        self.assertTrue(panel.on_drop(None, task["id"], 0, 10_000, columns["doing"], "doing"))
-        self.assertEqual([t["title"] for t in kanban.column(info, "doing")], ["already doing", "ship it"])
-        self.assertTrue(panel.on_drop(None, task["id"], 0, 0, columns["done"], "done"))
+        self.assertTrue(panel.on_drop(None, task["id"], 0, 10_000, "doing"))
+        self.assertEqual([t["title"] for t in kanban.column(info, "doing")], ["ship it", "already doing"])  # by creation time
+        self.assertTrue(panel.on_drop(None, task["id"], 0, 0, "done"))
         self.assertEqual(kanban.find(info, task["id"])["column"], "done")
-        self.assertFalse(panel.on_drop(None, "missing", 0, 0, columns["todo"], "todo"))
+        self.assertFalse(panel.on_drop(None, "missing", 0, 0, "todo"))
         while GLib.MainContext.default().iteration(False):
             pass
         self.assertTrue(saved)
+
+    def panel(self, view="columns"):
+        from types import SimpleNamespace
+
+        from cmux_gtk import kanban
+        state, saved = {"workspaces": {"k1": {}}}, []
+        win = SimpleNamespace(state=state, active_ws=lambda: {"id": 1, "key": "k1"}, workspace_title=lambda ws: "W",
+                              workspace_info=lambda key: state["workspaces"].setdefault(key, {}),
+                              save_state=lambda: saved.append(1), tasks_changed=lambda: None, settings={"tasks_view": view},
+                              prompt=lambda *a: None)
+        return kanban.KanbanPanel(win), state["workspaces"]["k1"], saved
+
+    @staticmethod
+    def walk(widget):
+        stack = [widget]
+        while stack:
+            current = stack.pop()
+            yield current
+            child = current.get_first_child()
+            while child is not None:
+                stack.append(child)
+                child = child.get_next_sibling()
+
+    def test_the_list_view_has_sections_filters_and_the_same_cards(self):
+        from cmux_gtk import kanban
+        panel, info, _saved = self.panel("list")
+        a = kanban.add(info, "fix login")
+        kanban.set_description(info, a["id"], "button\nnever answers")
+        kanban.toggle_tag(info, a["id"], "bug")
+        b = kanban.add(info, "ship docs", "doing")
+        kanban.set_priority(info, b["id"], "high")
+        kanban.add(info, "old thing", "done")
+        panel.refresh()
+        self.assertTrue(panel.filters.get_visible())
+
+        def titles():
+            return sorted(w.task_title for w in self.walk(panel.columns) if hasattr(w, "task_id"))
+        self.assertEqual(titles(), ["fix login", "old thing", "ship docs"])
+        labels = lambda: [w.get_label() for w in self.walk(panel.columns) if isinstance(w, panel.title.__class__) and w.get_label()]
+        self.assertIn("button never answers", labels())  # a one-line preview of the description
+        self.assertIn(f"{kanban.date_text(a)} {kanban.time_text(a)}", labels())
+        def cards_of(col):
+            section = next(w for w in self.walk(panel.columns) if isinstance(w, kanban.Gtk.Box) and f"kanban-{col}" in w.get_css_classes())
+            return section.get_last_child()  # the section's card list, after its header
+        self.assertEqual([cards_of(c).get_visible() for c in kanban.COLUMN_IDS], [True, True, False])  # Done starts folded
+        panel.collapsed.clear()
+        panel.on_filter()
+        self.assertTrue(cards_of("done").get_visible())
+        panel.search.set_text("LOGIN")
+        panel.on_filter()
+        self.assertEqual(titles(), ["fix login"])
+        panel.search.set_text("#2")  # a card's number
+        panel.on_filter()
+        self.assertEqual(titles(), ["ship docs"])
+        panel.search.set_text("")
+        panel.tag_drop.set_selected(2)  # Bug
+        self.assertEqual(titles(), ["fix login"])
+        panel.tag_drop.set_selected(0)
+        panel.prio_drop.set_selected(2)  # High
+        self.assertEqual(titles(), ["ship docs"])
+        panel.prio_drop.set_selected(0)
+        panel.win.settings["tasks_view"] = "columns"
+        panel.refresh()
+        self.assertFalse(panel.filters.get_visible())
+        self.assertEqual(titles(), ["fix login", "old thing", "ship docs"])  # filters apply to the list only
+
+    def test_the_eye_opens_the_whole_card_and_waiting_cards_get_answer_buttons(self):
+        from gi.repository import Gtk
+
+        from cmux_gtk import kanban
+        panel, info, saved = self.panel()
+        task = kanban.add(info, "wait for QA")
+        kanban.set_description(info, task["id"], "line one\nline two " + "long " * 80)
+        kanban.toggle_tag(info, task["id"], "waiting")
+        info["kanban"][0]["created_at"] = "2026-12-02T17:20:11-03:00"
+        panel.refresh()
+        self.assertEqual([w.get_tooltip_text() for w in self.walk(panel.columns) if isinstance(w, Gtk.MenuButton)].count("Show Task"), 1)
+        popover = panel.details(task)  # the eye builds this on click; popping it up needs a real window
+        self.assertTrue(popover.get_autohide())  # a click outside closes it
+        texts = [w.get_label() for w in self.walk(popover) if isinstance(w, Gtk.Label)]
+        self.assertIn("#1  wait for QA", texts)
+        self.assertCountEqual([t for t in texts if t in ("02/12/2026", "17:20", "In progress", "To do")], ["02/12/2026", "17:20", "To do"])
+        self.assertTrue(any(t.startswith("line one\nline two long") and not t.endswith("…") for t in texts))  # nothing cut off
+        close = next(w for w in self.walk(popover) if isinstance(w, Gtk.Button) and w.get_tooltip_text() == "Close")
+        close.emit("clicked")
+        self.assertFalse(popover.get_visible())
+        answers = [w for w in self.walk(panel.columns) if isinstance(w, Gtk.Button) and w.get_label() in ("✓ OK", "✗ Failed")]
+        self.assertEqual(len(answers), 2)
+        next(b for b in answers if b.get_label() == "✓ OK").emit("clicked")
+        from gi.repository import GLib
+        while GLib.MainContext.default().iteration(False):
+            pass
+        self.assertEqual((info["kanban"][0]["column"], info["kanban"][0]["result"], "tags" in info["kanban"][0]), ("done", "ok", False))
+        self.assertTrue(saved)
+        panel.refresh(force=True)
+        self.assertEqual([w for w in self.walk(panel.columns) if isinstance(w, Gtk.Button) and w.get_label() in ("✓ OK", "✗ Failed")], [])
+
+    def test_the_tasks_pin_locks_the_panels_width(self):
+        from types import SimpleNamespace
+
+        from gi.repository import Gtk
+
+        from cmux_gtk.window import Window
+        start, end = Gtk.Label(), Gtk.Label()
+        paned = Gtk.Paned(start_child=start, end_child=end)
+        mode = {"now": "kanban"}
+        win = SimpleNamespace(settings={"tasks_pinned": False}, right_split=paned, right_mode=lambda: mode["now"])
+        for name in ("right_locked", "apply_right_lock"):
+            setattr(win, name, getattr(Window, name).__get__(win))
+        handle = start.get_next_sibling()
+        win.apply_right_lock()
+        self.assertEqual((handle.get_can_target(), handle.get_focusable()), (True, True))
+        win.settings["tasks_pinned"] = True
+        win.apply_right_lock()
+        self.assertEqual((handle.get_can_target(), handle.get_focusable()), (False, False))  # divider cannot be dragged
+        mode["now"] = "dock"  # the lock is the Tasks panel's: other right-sidebar tabs resize as before
+        win.apply_right_lock()
+        self.assertEqual(handle.get_can_target(), True)
 
     def test_priority_is_set_cleared_and_validated(self):
         """A task's urgency level is saved, can be removed, and a hand-edited unknown level is dropped, not the task."""
@@ -1029,7 +1200,8 @@ class KanbanTest(unittest.TestCase):
         self.assertTrue(kanban.set_priority(info, task["id"], None))
         self.assertNotIn("priority", kanban.find(info, task["id"]))
         info["kanban"][0]["priority"] = "asap"
-        self.assertEqual(kanban.tasks(info), [{"id": task["id"], "title": "fix prod", "column": "todo"}])
+        self.assertEqual(kanban.tasks(info), [task])  # still the same card, minus the bad level
+        self.assertNotIn("priority", task)
 
     def test_tags_toggle_keep_order_and_drop_unknown(self):
         """Feature/Bug/Idea tags toggle on and off in a fixed order; unknown or duplicate tags from a hand edit are dropped."""

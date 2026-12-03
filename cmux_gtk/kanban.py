@@ -1,9 +1,11 @@
-"""Tasks: a To do / In progress / Done board per workspace, in the right sidebar.
+"""Tasks: a To do / In progress / Done board per workspace, in the right sidebar, as columns or as a list.
 
 Tasks live in the session's state file under the workspace's durable key (`workspace_info(ws_key(ws))["kanban"]`),
-beside the workspace's status and checklist, which this board leaves alone. List order is the order on the board.
+beside the workspace's status and checklist, which this board leaves alone. Each task has a `number` and a `created_at`
+time; a column lists its tasks oldest first, so the order is the order of creation.
 """
 import uuid
+from datetime import datetime
 
 from gi.repository import Adw, Gdk, GLib, GObject, Gtk, Pango
 
@@ -21,11 +23,32 @@ PRIORITY_IDS = [p for p, _, _ in PRIORITIES]
 TAGS = [("feature", "Feature", "Teal"), ("bug", "Bug", "Pink"), ("idea", "Idea", "Purple"), ("doubt", "Doubt", "Gray"),
         ("waiting", "Waiting", "Amber")]
 TAG_IDS = [t for t, _, _ in TAGS]
+# How a Waiting card ended: OK moves it to Done, Failed back to In progress.
+RESULTS = [("ok", "OK"), ("failed", "Failed")]
+RESULT_IDS = [r for r, _ in RESULTS]
 ACCENT_RING, WAITING_RING = rgba("rgba(74, 163, 255, 0.6)"), rgba("#ffb224")  # style.css accent and Waiting amber
 
 
+def now():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def when(task):
+    """The task's creation time as a local aware datetime; None for a card made before times were recorded."""
+    try:
+        value = datetime.fromisoformat(task["created_at"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return value.astimezone()
+
+
+def valid_number(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
 def tasks(info):
-    """The workspace's valid tasks, dropping malformed entries a hand edit may have left."""
+    """The workspace's valid tasks, dropping malformed entries a hand edit may have left, and numbering the ones
+    made before numbers existed in the order they are stored."""
     raw = info.get("kanban")
     if not isinstance(raw, list):
         return []
@@ -44,19 +67,36 @@ def tasks(info):
                 del t["tags"]
         if "description" in t and not (isinstance(t["description"], str) and t["description"].strip()):
             del t["description"]  # empty or not text from a hand edit
+        if "created_at" in t and when(t) is None:
+            del t["created_at"]  # not a time
+        if "result" in t and t["result"] not in RESULT_IDS:
+            del t["result"]
+    following = max((t["number"] for t in clean if valid_number(t.get("number"))), default=0) + 1
+    for t in clean:
+        if not valid_number(t.get("number")):
+            t["number"], following = following, following + 1
     return clean
 
 
+def order_key(task):
+    """Oldest first; a card without a time is older than any that has one, and numbers break ties."""
+    created = when(task)
+    return (created is not None, created.timestamp() if created else 0, task["number"])
+
+
 def column(info, col):
-    return [t for t in tasks(info) if t["column"] == col]
+    return sorted((t for t in tasks(info) if t["column"] == col), key=order_key)
 
 
 def add(info, title, col="todo"):
     title = title.strip()
     if not title or col not in COLUMN_IDS:
         return None
-    task = {"id": uuid.uuid4().hex[:12], "title": title, "column": col}
-    info["kanban"] = tasks(info) + [task]
+    existing = tasks(info)
+    # shortcut: the next number is the highest plus one, so deleting the newest card frees its number; keep a counter if that matters.
+    number = max((t["number"] for t in existing), default=0) + 1
+    task = {"id": uuid.uuid4().hex[:12], "title": title, "column": col, "number": number, "created_at": now()}
+    info["kanban"] = existing + [task]
     return task
 
 
@@ -105,7 +145,30 @@ def toggle_tag(info, task_id, tag):
     task["tags"] = [t for t in TAG_IDS if t in have]
     if not task["tags"]:
         del task["tags"]
+    if tag == "waiting" and "waiting" in have:
+        task.pop("result", None)  # waiting again: the last answer no longer applies
     return True
+
+
+def resolve(info, task_id, result):
+    """A Waiting card got its answer. OK moves it to Done and Failed back to In progress; either way it stops waiting
+    and keeps the result. False for a card that is not waiting."""
+    task = find(info, task_id)
+    if task is None or result not in RESULT_IDS or "waiting" not in task.get("tags", []):
+        return False
+    tags = [t for t in task["tags"] if t != "waiting"]
+    if tags:
+        task["tags"] = tags
+    else:
+        del task["tags"]
+    task["result"] = result
+    task["column"] = "done" if result == "ok" else "doing"
+    return True
+
+
+def clear_result(info, task_id):
+    task = find(info, task_id)
+    return task is not None and task.pop("result", None) is not None
 
 
 def delete(info, task_id):
@@ -114,50 +177,84 @@ def delete(info, task_id):
     return len(info["kanban"]) != len(before)
 
 
-def move(info, task_id, col, index=None):
-    """Put the task in `col` at `index` among that column's tasks (None: at the end). Other columns keep their order."""
+def move(info, task_id, col):
+    """Give the task `col`'s status. Its place in the column is fixed by its creation time."""
     task = find(info, task_id)
     if task is None or col not in COLUMN_IDS:
         return False
-    rest = [t for t in tasks(info) if t is not task]
-    target = [t for t in rest if t["column"] == col]
-    index = len(target) if index is None else max(0, min(index, len(target)))
     task["column"] = col
-    target.insert(index, task)
-    info["kanban"] = [t for c in COLUMN_IDS for t in (target if c == col else [t for t in rest if t["column"] == c])]
     return True
 
 
-def step(info, task_id, delta):
-    """Move a task one place up (-1) or down (+1) in its column."""
-    task = find(info, task_id)
-    if task is None:
-        return False
-    position = [t["id"] for t in column(info, task["column"])].index(task_id) + delta
-    return position >= 0 and move(info, task_id, task["column"], position)
+def date_text(task):
+    created = when(task)
+    return created and created.strftime("%d/%m/%Y")
+
+
+def time_text(task):
+    created = when(task)
+    return created and created.strftime("%H:%M")
 
 
 class KanbanPanel(Gtk.Box):
-    """Three columns side by side; a card dragged to another column takes that column's status."""
+    """The board: three columns side by side, or a list of status sections. A card dragged to another column or
+    section takes its status."""
 
     def __init__(self, win):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_top=6, margin_start=6, margin_end=6)
         self.win, self.key, self.shown = win, None, None
+        self.collapsed, self.query, self.tag_filter, self.prio_filter = {"done"}, "", "", ""  # list view state
         self.title = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, css_classes=["dim-label", "caption"])
         self.append(self.title)
-        self.columns = Gtk.Box(spacing=6, homogeneous=True, margin_bottom=6)
+        self.search = Gtk.SearchEntry(placeholder_text="Filter tasks", hexpand=True)
+        self.search.update_property([Gtk.AccessibleProperty.LABEL], ["Filter tasks by text or number"])
+        self.search.connect("search-changed", self.on_filter)
+        self.tag_drop = Gtk.DropDown.new_from_strings(["All tags"] + [label for _t, label, _c in TAGS])
+        self.prio_drop = Gtk.DropDown.new_from_strings(["Any priority"] + [label for _p, label, _c in PRIORITIES])
+        self.tag_drop.update_property([Gtk.AccessibleProperty.LABEL], ["Filter by tag"])
+        self.prio_drop.update_property([Gtk.AccessibleProperty.LABEL], ["Filter by priority"])
+        for drop in (self.tag_drop, self.prio_drop):
+            drop.connect("notify::selected", self.on_filter)
+        self.filters = Gtk.Box(spacing=6, visible=False)
+        for widget in (self.search, self.tag_drop, self.prio_drop):
+            self.filters.append(widget)
+        self.append(self.filters)
+        self.columns = Gtk.Box(spacing=6, homogeneous=True, margin_bottom=6)  # holds either layout
         self.append(Gtk.ScrolledWindow(child=self.columns, vexpand=True, vscrollbar_policy=Gtk.PolicyType.AUTOMATIC))
 
     def info(self):
         return self.win.workspace_info(self.key)
+
+    def view(self):
+        return "list" if self.win.settings.get("tasks_view") == "list" else "columns"
 
     def changed(self):
         self.win.save_state()
         self.refresh(force=True)
         self.win.tasks_changed()
 
+    def on_filter(self, *_):
+        self.query = self.search.get_text().strip().lower()
+        tag, prio = self.tag_drop.get_selected(), self.prio_drop.get_selected()
+        self.tag_filter = TAGS[tag - 1][0] if tag else ""
+        self.prio_filter = PRIORITIES[prio - 1][0] if prio else ""
+        self.refresh(force=True)
+
+    def matches(self, task):
+        if self.tag_filter and self.tag_filter not in task.get("tags", []):
+            return False
+        if self.prio_filter and task.get("priority") != self.prio_filter:
+            return False
+        query = self.query
+        return (not query or query in task["title"].lower() or query in task.get("description", "").lower()
+                or query.lstrip("#") == str(task["number"]))
+
     def refresh(self, force=False):
         ws = self.win.active_ws()
+        mode = self.view()
+        self.filters.set_visible(mode == "list")
+        self.columns.set_orientation(Gtk.Orientation.HORIZONTAL if mode == "columns" else Gtk.Orientation.VERTICAL)
+        self.columns.set_homogeneous(mode == "columns")
         if ws is None:  # no workspace: an empty board, never the last workspace's tasks
             self.key = self.shown = None
             self.title.set_label("No workspace")
@@ -165,7 +262,8 @@ class KanbanPanel(Gtk.Box):
                 self.columns.remove(child)
             return
         key = ws_key(ws)
-        data = (key, self.win.workspace_title(ws), repr(self.win.state["workspaces"].get(key, {}).get("kanban")))
+        data = (key, self.win.workspace_title(ws), repr(self.win.state["workspaces"].get(key, {}).get("kanban")), mode,
+                tuple(sorted(self.collapsed)), self.query, self.tag_filter, self.prio_filter)
         if data == self.shown and not force:
             return  # nothing changed: keep the widgets, so a drag or an open popover is not interrupted
         self.key, self.shown = key, data
@@ -175,67 +273,117 @@ class KanbanPanel(Gtk.Box):
         info = self.info()
         for col, label in COLUMNS:
             items = column(info, col)
-            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, width_request=120,
-                          css_classes=["kanban-column", f"kanban-{col}"])
-            head = Gtk.Box(spacing=4)
-            head.append(Gtk.Label(label=label, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END, css_classes=["heading"]))
-            head.append(Gtk.Label(label=str(len(items)), css_classes=["dim-label", "caption"]))
-            add_button = Gtk.Button(icon_name="list-add-symbolic", tooltip_text=f"New Task in {label}", css_classes=["flat", "circular"])
-            add_button.update_property([Gtk.AccessibleProperty.LABEL], [f"New task in {label}"])
-            add_button.connect("clicked", lambda b, col=col: self.win.prompt(
-                b, "", "New task", lambda text, col=col: add(self.info(), text, col) and self.changed()))
-            head.append(add_button)
-            box.append(head)
-            cards = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, vexpand=True)
-            for index, task in enumerate(items):
-                cards.append(self.card(task, index, len(items)))
-            if not items:
-                cards.append(Gtk.Label(label="Drop tasks here", css_classes=["dim-label", "caption"], margin_top=12))
-            box.append(cards)
-            # the whole column, empty space included, takes drops; GTK marks it :drop(active) while a card hovers
-            drop = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE)
-            drop.connect("drop", self.on_drop, cards, col)
-            box.add_controller(drop)
-            # G2 corners; the drop highlight is a border on the same outline
-            self.columns.append(G2Bin(box, 10, lambda box=box: (ACCENT_RING, 2, None)
-                                      if box.get_state_flags() & Gtk.StateFlags.DROP_ACTIVE else None))
+            total = len(items)
+            if mode == "list":
+                items = [t for t in items if self.matches(t)]
+            self.columns.append(self.section(col, label, items, total, mode == "list"))
 
-    def card(self, task, index, count):
-        card = Gtk.Box(spacing=2, css_classes=["card", "kanban-card"] + (["waiting"] if "waiting" in task.get("tags", []) else []))
+    def section(self, col, label, items, total, wide):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, width_request=120,
+                      css_classes=["kanban-column", f"kanban-{col}"])
+        head = Gtk.Box(spacing=4)
+        counter = Gtk.Label(label=str(total) if len(items) == total else f"{len(items)}/{total}", css_classes=["dim-label", "caption"])
+        collapsed = wide and col in self.collapsed
+        if wide:  # a list section folds away; its header is the button
+            title = Gtk.Box(spacing=4, hexpand=True)
+            title.append(Gtk.Image(icon_name="pan-end-symbolic" if collapsed else "pan-down-symbolic"))
+            title.append(Gtk.Label(label=label, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END, css_classes=["heading"]))
+            fold = Gtk.Button(child=title, hexpand=True, css_classes=["flat", "kanban-fold"],
+                              tooltip_text=f"{'Expand' if collapsed else 'Collapse'} {label}")
+            fold.update_property([Gtk.AccessibleProperty.LABEL], [f"{label}, {'collapsed' if collapsed else 'expanded'}"])
+            fold.connect("clicked", lambda _b, col=col: (self.collapsed.symmetric_difference_update({col}), self.refresh(force=True)))
+            head.append(fold)
+        else:
+            head.append(Gtk.Label(label=label, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END, css_classes=["heading"]))
+        head.append(counter)
+        add_button = Gtk.Button(icon_name="list-add-symbolic", tooltip_text=f"New Task in {label}", css_classes=["flat", "circular"])
+        add_button.update_property([Gtk.AccessibleProperty.LABEL], [f"New task in {label}"])
+        add_button.connect("clicked", lambda b, col=col: self.win.prompt(
+            b, "", "New task", lambda text, col=col: add(self.info(), text, col) and self.changed()))
+        head.append(add_button)
+        box.append(head)
+        cards = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, vexpand=not wide, visible=not collapsed)
+        for task in items:
+            cards.append(self.card(task, wide))
+        if not items:
+            cards.append(Gtk.Label(label="No matching tasks" if total else "Drop tasks here", css_classes=["dim-label", "caption"], margin_top=12))
+        box.append(cards)
+        # the whole section, empty space included, takes drops; GTK marks it :drop(active) while a card hovers
+        drop = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE)
+        drop.connect("drop", self.on_drop, col)
+        box.add_controller(drop)
+        # G2 corners; the drop highlight is a border on the same outline
+        return G2Bin(box, 10, lambda box=box: (ACCENT_RING, 2, None) if box.get_state_flags() & Gtk.StateFlags.DROP_ACTIVE else None)
+
+    def chips(self, task):
+        level = next((p for p in PRIORITIES if p[0] == task.get("priority")), None)
+        result = next((r for r in RESULTS if r[0] == task.get("result")), None)
+        chips = [(f"Card {task['number']}", f"#{task['number']}", "task-number")]
+        chips += [(f"Priority {level[1]}", level[1], f"priority-{level[0]}")] if level else []
+        chips += [(f"Tag {label}", label, f"tag-{tag}") for tag, label, _ in TAGS if tag in task.get("tags", [])]
+        chips += [(f"Result {result[1]}", result[1], f"result-{result[0]}")] if result else []
+        row = Adw.WrapBox(child_spacing=4, line_spacing=4)  # a narrow column wraps its chips
+        for name, label, css in chips:
+            chip = Gtk.Label(label=label, css_classes=["status-chip", css])
+            chip.update_property([Gtk.AccessibleProperty.LABEL], [name])
+            row.append(chip)
+        return row
+
+    def card(self, task, wide=False):
+        ident, info = task["id"], self.info
+        waiting = "waiting" in task.get("tags", [])
+        card = Gtk.Box(spacing=2, css_classes=["card", "kanban-card"] + (["waiting"] if waiting else []), focusable=True)
         level = next((p for p in PRIORITIES if p[0] == task.get("priority")), None)
         if level:  # the workspace-style color stripe on the card's left edge
             card.append(Gtk.Box(width_request=4, css_classes=["kanban-stripe", stripe_class(COLORS[level[2]])]))
         text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, hexpand=True, margin_start=8, margin_top=6, margin_bottom=6)
-        chips = [(f"Priority {level[1]}", level[1], f"priority-{level[0]}")] if level else []
-        chips += [(f"Tag {label}", label, f"tag-{tag}") for tag, label, _ in TAGS if tag in task.get("tags", [])]
-        if chips:
-            row = Gtk.Box(spacing=4)
-            for name, label, css in chips:
-                chip = Gtk.Label(label=label, css_classes=["status-chip", css])
-                chip.update_property([Gtk.AccessibleProperty.LABEL], [name])
-                row.append(chip)
-            text.append(row)
-        text.append(Gtk.Label(label=task["title"], xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR))
-        if task.get("description"):
-            text.append(Gtk.Label(label=task["description"], xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
-                                  lines=4, ellipsize=Pango.EllipsizeMode.END, css_classes=["dim-label", "caption"]))
+        title = Gtk.Label(label=task["title"], xalign=0, hexpand=True, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR)
+        description = task.get("description")
+        if wide:  # list row: title and date, then chips and a one-line preview
+            top = Gtk.Box(spacing=8)
+            top.append(title)
+            if date_text(task):
+                top.append(Gtk.Label(label=f"{date_text(task)} {time_text(task)}", valign=Gtk.Align.START, css_classes=["dim-label", "caption"]))
+            text.append(top)
+            text.append(self.chips(task))
+            if description:
+                text.append(Gtk.Label(label=" ".join(description.split()), xalign=0, ellipsize=Pango.EllipsizeMode.END,
+                                      css_classes=["dim-label", "caption"]))
+        else:
+            text.append(self.chips(task))
+            text.append(title)
+            if description:
+                text.append(Gtk.Label(label=description, xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                                      lines=4, ellipsize=Pango.EllipsizeMode.END, css_classes=["dim-label", "caption"]))
+        if waiting:  # the card's answer comes back from here: OK finishes it, Failed sends it back to work
+            answer = Gtk.Box(spacing=4)
+            for result, label, css in (("ok", "✓ OK", "resolve-ok"), ("failed", "✗ Failed", "resolve-failed")):
+                button = Gtk.Button(label=label, css_classes=["flat", "caption", css],
+                                    tooltip_text="It worked: move to Done" if result == "ok" else "It did not work: back to In progress")
+                button.update_property([Gtk.AccessibleProperty.LABEL], [f"Mark {task['title']} as {result}"])
+                button.connect("clicked", lambda _b, result=result: GLib.idle_add(  # after the click: the board rebuilds
+                    lambda: resolve(info(), ident, result) and self.changed() and False))
+                answer.append(button)
+            text.append(answer)
         card.append(text)
+        eye = Gtk.MenuButton(icon_name="view-reveal-symbolic", tooltip_text="Show Task", valign=Gtk.Align.START, css_classes=["flat"])
+        eye.update_property([Gtk.AccessibleProperty.LABEL], [f"Show details of {task['title']}"])
+        eye.set_create_popup_func(lambda button: button.set_popover(self.details(task)))
         menu = Gtk.MenuButton(icon_name="view-more-symbolic", tooltip_text="Task Actions", valign=Gtk.Align.START, css_classes=["flat"])
         menu.update_property([Gtk.AccessibleProperty.LABEL], [f"Actions for {task['title']}"])
-        info, ident = self.info, task["id"]
         entries = [("Edit…", lambda: self.win.prompt(card, task["title"], "Task", lambda text: edit(info(), ident, text) and self.changed())),
                    ("Description…", lambda: self.describe(task))]
         entries += [(f"Move to {label}", lambda c=c: move(info(), ident, c) and self.changed()) for c, label in COLUMNS if c != task["column"]]
+        if waiting:
+            entries += [(f"Resolve: {label}", lambda r=r: resolve(info(), ident, r) and self.changed()) for r, label in RESULTS]
+        if "result" in task:
+            entries.append(("Clear Result", lambda: clear_result(info(), ident) and self.changed()))
         entries += [(f"Priority: {label}", lambda p=p: set_priority(info(), ident, p) and self.changed())
                     for p, label, _ in PRIORITIES if p != task.get("priority")]
         entries += [(f"{'Remove Tag' if tag in task.get('tags', []) else 'Tag'}: {label}",
                      lambda tag=tag: toggle_tag(info(), ident, tag) and self.changed()) for tag, label, _ in TAGS]
         if "priority" in task:
             entries.append(("No Priority", lambda: set_priority(info(), ident, None) and self.changed()))
-        if index > 0:
-            entries.append(("Move Up", lambda: step(info(), ident, -1) and self.changed()))
-        if index < count - 1:
-            entries.append(("Move Down", lambda: step(info(), ident, 1) and self.changed()))
         entries.append(("Delete", lambda: delete(info(), ident) and self.changed()))
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         popover = Gtk.Popover(child=box)
@@ -245,16 +393,21 @@ class KanbanPanel(Gtk.Box):
             button.connect("clicked", lambda _b, fn=fn: (popover.popdown(), GLib.idle_add(lambda: fn() and False)))
             box.append(button)
         menu.set_popover(popover)
-        card.append(menu)
-        card.set_tooltip_text("Drag to another column to change its status, or use the ⋮ menu")
+        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL if wide else Gtk.Orientation.VERTICAL, valign=Gtk.Align.START)
+        actions.append(eye)
+        actions.append(menu)
+        card.append(actions)
+        card.set_tooltip_text("Drag to another column to change its status, or use the ⋮ menu. Enter shows the task.")
         card.set_cursor_from_name("grab")
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", lambda _c, keyval, *_: (eye.popup(), True)[1] if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) else False)
+        card.add_controller(keys)
         source = Gtk.DragSource(actions=Gdk.DragAction.MOVE)
         source.connect("prepare", lambda *_: Gdk.ContentProvider.new_for_value(ident))
         source.connect("drag-begin", lambda src, _drag: (src.set_icon(Gtk.WidgetPaintable.new(card), 0, 0),
                                                           card.add_css_class("dragging")))
         source.connect("drag-end", lambda *_: card.remove_css_class("dragging"))
         card.add_controller(source)
-        waiting = "waiting" in task.get("tags", [])
 
         def border():
             if waiting:
@@ -263,8 +416,39 @@ class KanbanPanel(Gtk.Box):
             line.alpha = 0.14
             return line, 1, None
         frame = G2Bin(card, 12, border)
-        frame.task_id, frame.task_title = task["id"], task["title"]
+        frame.task_id, frame.task_title = ident, task["title"]
         return frame
+
+    def details(self, task):
+        """The open card: number, name, date, time, status and the whole description. A click outside or the close
+        button dismisses it."""
+        popover = Gtk.Popover(autohide=True)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, width_request=300,
+                      margin_top=10, margin_bottom=10, margin_start=12, margin_end=12)
+        head = Gtk.Box(spacing=6)
+        head.append(Gtk.Label(label=f"#{task['number']}  {task['title']}", xalign=0, hexpand=True, wrap=True,
+                              wrap_mode=Pango.WrapMode.WORD_CHAR, css_classes=["title-4"]))  # not .heading: a Done column colors that
+        close = Gtk.Button(icon_name="window-close-symbolic", tooltip_text="Close", valign=Gtk.Align.START, css_classes=["flat", "circular"])
+        close.connect("clicked", lambda _b: popover.popdown())
+        head.append(close)
+        box.append(head)
+        facts = Gtk.Grid(column_spacing=12, row_spacing=2)
+        status = dict(COLUMNS)[task["column"]]
+        for row, (name, value) in enumerate((("Date", date_text(task) or "before dates were recorded"),
+                                             ("Time", time_text(task) or "—"), ("Status", status))):
+            facts.attach(Gtk.Label(label=name, xalign=0, css_classes=["dim-label"]), 0, row, 1, 1)
+            facts.attach(Gtk.Label(label=value, xalign=0), 1, row, 1, 1)
+        box.append(facts)
+        box.append(self.chips(task))
+        box.append(Gtk.Separator())
+        body = Gtk.Label(label=task.get("description") or "No description", xalign=0, yalign=0, wrap=True, selectable=True,
+                         wrap_mode=Pango.WrapMode.WORD_CHAR, css_classes=[] if task.get("description") else ["dim-label"])
+        box.append(Gtk.ScrolledWindow(child=body, propagate_natural_height=True, max_content_height=320,
+                                      hscrollbar_policy=Gtk.PolicyType.NEVER))
+        popover.set_child(box)
+        # a selectable label would take the first focus and show its whole text selected
+        popover.connect("map", lambda _p: close.grab_focus())
+        return popover
 
     def describe(self, task):
         """Plain-text description in a multi-line dialog, like the workspace description."""
@@ -285,16 +469,10 @@ class KanbanPanel(Gtk.Box):
         dialog.connect("response", done)
         dialog.present(self.win)
 
-    def on_drop(self, _target, value, _x, y, cards, col):
-        """Dropped on a column: the task takes that column's status and goes before the card under the pointer."""
+    def on_drop(self, _target, value, _x, _y, col):
+        """Dropped on a column or section: the task takes that status; its place follows its creation time."""
         if find(self.info(), value) is None:
             return False
-        index, child = 0, cards.get_first_child()
-        while child is not None:  # cards above the pointer, not counting the dragged card itself
-            ok, rect = child.compute_bounds(cards.get_parent())
-            if getattr(child, "task_id", value) != value and ok and y > rect.get_y() + rect.get_height() / 2:
-                index += 1
-            child = child.get_next_sibling()
-        moved = move(self.info(), value, col, index)
+        moved = move(self.info(), value, col)
         GLib.idle_add(lambda: self.changed() and False)  # not inside the drop handler: rebuilding destroys the target
         return moved
