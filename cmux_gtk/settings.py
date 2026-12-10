@@ -57,6 +57,11 @@ class SettingsDialog(Adw.PreferencesDialog):
             sidebar.add(self.switch(key, title))
         page.add(sidebar)
 
+        workspaces = Adw.PreferencesGroup(title="Workspaces")
+        workspaces.add(self.switch("close_workspace_keeps_terminals",
+                                   "Closing a workspace leaves its terminals running, so Reopen Closed Workspace can put them back (off: they end, as on macOS)"))
+        page.add(workspaces)
+
         dock = Adw.PreferencesGroup(title="Dock")
         dock.add(self.switch("shared_dock", "One Dock for the window, shared by all workspaces (as on macOS); it starts from ~/.config/cmux/dock.json"))
         page.add(dock)

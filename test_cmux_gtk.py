@@ -1,10 +1,11 @@
 """End-to-end check of the frontend's protocol path against a real cmux-tui server.
 
-Run: CMUX_TUI_BIN=.build/cmux/cmux-tui/target/release/cmux-tui python3 -m unittest test_cmux_gtk
+Run: CMUX_TUI_BIN=../../target/debug/cmux-tui python3 -m unittest test_cmux_gtk
 """
 import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -701,35 +702,40 @@ class WorkspaceCardsTest(unittest.TestCase):
                               toast=lambda text: sent.append(("toast", text)), save_state=lambda: sent.append(("save",)),
                               queue_render=lambda: None, tab_title=lambda tab: f"tab {tab['surface']}",
                               workspace_title=lambda ws: ws["name"], ws_by_id=lambda i: next(w for w in tree["workspaces"] if w["id"] == i))
-        for name in ("tab_pinned", "workspace_root", "workspace_info", "close_tab", "close_surface"):
+        for name in ("tab_pinned", "workspace_root", "terminal_dir", "workspace_info", "close_tab", "close_surface"):
             setattr(win, name, getattr(Window, name).__get__(win))
         return win
 
-    def test_new_terminals_open_where_the_workspace_started(self):
+    def test_new_terminals_always_open_in_home_unless_the_workspace_pins_a_folder(self):
         from types import SimpleNamespace
 
         from cmux_gtk.window import Window
-        root, later = tempfile.mkdtemp(), tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
-        self.addCleanup(shutil.rmtree, later, ignore_errors=True)
+        home, pinned = os.path.expanduser("~"), tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, pinned, ignore_errors=True)
         tab = {"surface": 1, "kind": "pty", "terminal_id": "t1", "terminal_resource_id": "term_1"}
         ws = {"id": 7, "key": "k", "name": "W", "screens": [{"panes": [{"id": 3, "active_tab": 0, "tabs": [tab]}]}]}
         win = self.window({"workspaces": [ws]})
-        Window.note_root(win, 1, root)
-        Window.note_root(win, 1, later)  # a later directory does not move the start folder
-        self.assertEqual(win.workspace_root(ws), root)
         win.active_ws, win.focused = lambda: ws, 1
-        win.meta = SimpleNamespace(cwd={1: later})
+        win.meta = SimpleNamespace(cwd={1: "/somewhere/else"}, summary=lambda w: (pinned, None, None, None))
         win.pane_data = lambda pane: ws["screens"][0]["panes"][0]
         win.surfaces, win.bootstrap = {}, None
         Window.new_tab(win, 3)
-        self.assertEqual(win.sent[-1], ("new-tab", {"pane": 3, "cwd": root}))
+        self.assertEqual(win.sent[-1], ("new-tab", {"pane": 3, "cwd": home}))  # not the focused terminal's folder
         win.fill_new_pane = lambda msg, fill: fill(9, lambda r: None)
         win.ctl.call = lambda cmd, cb=None, **p: (win.sent.append((cmd, p)), cmd == "split" and cb({"ok": True}))
-        Window.split(win, 3, "right")  # the pane's terminal is elsewhere: the new pane gets a terminal in the root
-        self.assertEqual(win.sent[-2:], [("split", {"pane": 3, "dir": "right"}), ("new-tab", {"pane": 9, "cwd": root})])
-        shutil.rmtree(root)
-        self.assertIsNone(win.workspace_root(ws))  # a deleted folder falls back to the focused terminal's directory
+        Window.split(win, 3, "right")  # the pane's terminal is elsewhere: the new pane gets a terminal in home
+        self.assertEqual(win.sent[-2:], [("split", {"pane": 3, "dir": "right"}), ("new-tab", {"pane": 9, "cwd": home})])
+        win.ctl.call = lambda cmd, cb=None, **p: win.sent.append((cmd, p))
+        Window.on_ws_set_root(win, 7)  # "Open New Terminals in the Current Folder" pins that folder
+        self.assertEqual(win.workspace_root(ws), pinned)
+        Window.new_tab(win, 3)
+        self.assertEqual(win.sent[-1], ("new-tab", {"pane": 3, "cwd": pinned}))
+        win.state["workspaces"]["k"]["root"] = "/an/old/automatic/start/folder"  # saved before roots had to be pinned
+        win.state["workspaces"]["k"].pop("pinned_root")
+        self.assertIsNone(win.workspace_root(ws))
+        shutil.rmtree(pinned)
+        win.state["workspaces"]["k"]["pinned_root"] = pinned
+        self.assertEqual(win.terminal_dir(ws), home)  # a deleted pinned folder falls back to home
 
     def test_a_pinned_tab_is_not_closed_by_tab_or_workspace_commands(self):
         from cmux_gtk.window import Window
@@ -876,6 +882,7 @@ class TasksCliTest(unittest.TestCase):
         self.assertEqual(self.call("resolve", ident[:4], "failed"), "ok")
         card = json.loads(self.call("list", "--json"))[0]
         self.assertEqual((card["column"], card["tags"], card["result"]), ("doing", ["bug"], "failed"))
+        self.assertNotIn("resolved_at", card)  # Failed records no resolution time
         self.assertIn("result: failed", self.call("list"))
         with self.assertRaises(SystemExit) as raised:  # no longer waiting: nothing to answer
             self.call("resolve", ident, "ok")
@@ -883,7 +890,60 @@ class TasksCliTest(unittest.TestCase):
         self.call("update", ident, "--tags", "bug,waiting")
         self.assertNotIn("result", json.loads(self.call("list", "--json"))[0])  # waiting again clears the old answer
         self.call("resolve", ident, "ok")
+        card = json.loads(self.call("list", "--json"))[0]
+        self.assertEqual((card["column"], card["result"]), ("done", "ok"))
+        self.assertEqual(datetime.fromisoformat(card["resolved_at"]).tzinfo is not None, True)  # OK records the time
+        self.call("update", ident, "--tags", "waiting")
+        self.assertNotIn("resolved_at", json.loads(self.call("list", "--json"))[0])  # waiting again clears it
+        self.call("resolve", ident, "ok")
         self.assertEqual(json.loads(self.call("list", "--json", "--column", "done"))[0]["result"], "ok")
+
+    def seed_orphan(self, cards=2, key="k-gone"):
+        state = self.store.state_file("main")
+        state["workspaces"][key] = {"root": "/work/old", "kanban": [
+            {"id": f"o{i}", "title": f"old {i}", "column": "todo", "number": i + 1, "created_at": "2026-01-01T00:00:00+00:00"}
+            for i in range(cards)]}
+        state.save()
+        return json.dumps(state["workspaces"][key], sort_keys=True)
+
+    def test_orphan_boards_are_listed_with_their_cards_and_live_boards_are_not(self):
+        self.call("add", "live card")
+        self.seed_orphan()
+        out = self.call("orphans")
+        self.assertIn("k-gone", out)
+        self.assertIn("2 tasks", out)
+        self.assertNotIn("k-cmux", out)
+
+    def test_adopt_adds_the_orphans_cards_renumbered_and_never_deletes_the_orphan(self):
+        self.call("add", "mine")
+        before = self.seed_orphan()
+        self.assertEqual(self.call("adopt", "k-gone"), "2 tasks added")
+        listed = json.loads(self.call("list", "--json"))
+        self.assertEqual([(t["number"], t["title"]) for t in listed], [(1, "mine"), (2, "old 0"), (3, "old 1")])
+        state = self.store.state_file("main")
+        self.assertEqual(json.dumps(state["workspaces"]["k-gone"], sort_keys=True), before)  # untouched
+
+    def test_adopting_twice_adds_nothing_the_second_time(self):
+        self.seed_orphan()
+        self.call("adopt", "k-gone")
+        self.assertEqual(self.call("adopt", "k-gone"), "0 tasks added")
+        self.assertEqual(len(json.loads(self.call("list", "--json"))), 2)
+
+    def test_adopt_unknown_or_live_key_exits_without_changes(self):
+        self.call("add", "mine")
+        for key in ("nope", "k-other"):
+            with self.assertRaises(SystemExit):
+                self.call("adopt", key)
+        self.assertEqual(len(json.loads(self.call("list", "--json"))), 1)
+
+    def test_a_card_id_clash_with_different_content_still_keeps_both(self):
+        self.call("add", "mine")
+        mine = json.loads(self.call("list", "--json"))[0]
+        state = self.store.state_file("main")
+        state["workspaces"]["k-gone"] = {"kanban": [{"id": mine["id"], "title": "other card, same id", "column": "doing", "number": 1}]}
+        state.save()
+        self.call("adopt", "k-gone")
+        self.assertEqual(sorted(t["title"] for t in json.loads(self.call("list", "--json"))), ["mine", "other card, same id"])
 
     def test_bad_input_exits_without_touching_the_board(self):
         for argv in (["add", "x", "--tags", "nope"], ["update", "zzz", "--title", "x"], ["add", "  "], ["list", "-w", "missing"]):
@@ -903,7 +963,9 @@ class TasksLiveReloadTest(unittest.TestCase):
             state = store.state_file("main")
             state["workspaces"] = {"a": {"color": "red", "kanban": [{"id": "1", "title": "mine", "column": "todo"}]}}
             state.save()
-            win = SimpleNamespace(state=state, state_reload=1, closed=False, tasks_changed=unittest.mock.Mock())
+            win = SimpleNamespace(state=state, state_reload=1, closed=False, tasks_changed=unittest.mock.Mock(),
+                                  state_base=json.loads(json.dumps(state["workspaces"])))
+            win.sync_from_disk = Window.sync_from_disk.__get__(win)
             disk = store.state_file("main")  # what `cmux-gtk tasks` writes: a new board and a board for a new workspace
             disk["workspaces"]["a"]["kanban"].append({"id": "2", "title": "from codex", "column": "todo"})
             disk["workspaces"]["b"] = {"kanban": [{"id": "3", "title": "new ws", "column": "doing"}]}
@@ -917,6 +979,212 @@ class TasksLiveReloadTest(unittest.TestCase):
         with unittest.mock.patch.object(store.GLib, "get_user_state_dir", return_value=dir_):
             Window.reload_tasks(win)  # nothing new on disk: no redraw
         self.assertEqual(win.tasks_changed.call_count, 1)
+
+
+class ReopenWorkspaceLayoutTest(unittest.TestCase):
+    """Reopen Closed Workspace recreates the splits, tabs, folders and URLs, and puts still-running terminals back."""
+
+    @staticmethod
+    def tab(surface, kind="pty", **extra):
+        base = {"surface": surface, "kind": kind, "name": None, "terminal_resource_id": f"term_{surface}" if kind == "pty" else None}
+        return {**base, **extra}
+
+    def workspace(self):
+        panes = [{"id": 1, "active_tab": 1, "tabs": [self.tab(11, name="api"), self.tab(12)]},
+                 {"id": 2, "active_tab": 0, "tabs": [self.tab(13, "browser", url="https://example.test/docs")]},
+                 {"id": 3, "active_tab": 0, "tabs": [self.tab(14)]}]
+        layout = {"type": "split", "dir": "right", "ratio": 0.6, "split": 7,
+                  "a": {"type": "leaf", "pane": 1},
+                  "b": {"type": "split", "dir": "down", "ratio": 0.25, "split": 8,
+                        "a": {"type": "leaf", "pane": 2}, "b": {"type": "leaf", "pane": 3}}}
+        return {"id": 5, "key": "old", "name": "API NF", "screens": [{"id": 50, "active": True, "active_pane": 1,
+                                                                       "layout": layout, "panes": panes}]}
+
+    def win(self, alive=(), project_ok=True):
+        """A window whose server answers the calls reopening makes; `log` records every call in order."""
+        from types import SimpleNamespace
+
+        from cmux_gtk.window import Window
+        log, toasts = [], []
+        state = {"workspaces": {"old": {"kanban": [{"id": "a", "title": "t", "column": "todo"}], "color": "#f76b15"}}}
+        new_panes = lambda n: [{"pane": 100 + i, "surface": 200 + i} for i in range(n)]
+        listing = {"workspaces": [{"id": 9, "resource_id": "ws_new", "screens": [
+            {"id": 60, "resource_id": "scr_new", "panes": [{"id": 100 + i, "resource_id": f"pane_{100 + i}", "tabs": [{"surface": 200 + i}]}
+                                                          for i in range(3)]}]}]}
+
+        def call(cmd, cb=None, **p):
+            log.append((cmd, p))
+            replies = {"create-workspace": {"ok": True, "data": {"key": "NEW", "index": 3, "workspace": 9}},
+                       "apply-layout": {"ok": True, "data": {"panes": new_panes(len(self.leaves(p.get("layout", {}))))}},
+                       "new-tab": {"ok": True, "data": {"surface": 300 + len(log)}},
+                       "list-workspaces": {"ok": True, "data": listing}}
+            if cb and cmd in replies:
+                cb(replies[cmd])
+
+        def request(op, cb=None, **p):
+            log.append((op, p))
+            if op == "terminal.list":
+                cb({"ok": True, "result": [{"id": t, "running": True, "tab_ids": []} for t in alive]})
+            elif op == "terminal.project" and cb:
+                cb({"ok": project_ok, "error": {"message": "refused"}})
+        win = SimpleNamespace(state=state, log=log, toasts=toasts, ctl=SimpleNamespace(call=call, request=request),
+                              toast=toasts.append, save_state=lambda: None, target_pane=lambda: 1, refresh=lambda: log.append(("refresh",)),
+                              close_surface=lambda surface, remember=True: log.append(("close-surface", surface, remember)),
+                              settings={"close_workspace_keeps_terminals": True}, surfaces={},
+                              workspace_title=lambda ws: ws["name"],
+                              meta=SimpleNamespace(cwd={11: "/work/api", 12: "/work/api/tests", 14: "/work/web"}, summary=lambda ws: ("/work/api",)))
+        win.workspace_info = Window.workspace_info.__get__(win)
+        return win
+
+    @staticmethod
+    def params(win, op):
+        return [entry[1] for entry in win.log if entry[0] == op and len(entry) == 2]
+
+    @staticmethod
+    def leaves(layout):
+        return [layout] if layout.get("type") == "leaf" else ReopenWorkspaceLayoutTest.leaves(layout["a"]) + ReopenWorkspaceLayoutTest.leaves(layout["b"]) if layout else []
+
+    def test_the_layout_keeps_splits_tabs_folders_names_urls_and_the_focused_tab(self):
+        from cmux_gtk import history
+        definition = history.layout_definition(self.win(), self.workspace())
+        root = definition["layout"]
+        self.assertEqual((root["direction"], root["split"]), ("horizontal", 0.6))
+        first = root["children"][0]["pane"]["surfaces"]
+        self.assertEqual([(s["type"], s.get("name"), s.get("cwd")) for s in first],
+                         [("terminal", "api", "/work/api"), ("terminal", None, "/work/api/tests")])
+        self.assertEqual([s.get("terminal") for s in first], ["term_11", "term_12"])
+        self.assertEqual([bool(s.get("focus")) for s in first], [False, True])  # the pane's active tab
+        down = root["children"][1]
+        self.assertEqual((down["direction"], down["split"]), ("vertical", 0.25))
+        self.assertEqual(down["children"][0]["pane"]["surfaces"], [{"type": "browser", "url": "https://example.test/docs", "name": None}])
+
+    def test_the_saved_layout_is_a_valid_definition_for_the_existing_builder(self):
+        from cmux_gtk import history, layouts
+        definition = history.layout_definition(self.win(), self.workspace())
+        layout, panes, _cwd = layouts.plan(definition, "/")
+        self.assertEqual(len(panes), 3)
+        self.assertEqual([[s["kind"] for s in leaf] for leaf in panes], [["terminal", "terminal"], ["browser"], ["terminal"]])
+        self.assertEqual(layout["type"], "split")
+
+    def test_a_stack_becomes_a_column_of_panes_and_nothing_is_dropped(self):
+        from cmux_gtk import history, layouts
+        ws = self.workspace()
+        ws["screens"][0]["layout"] = {"type": "stack", "panes": [1, 2, 3], "expanded": 2}
+        _layout, panes, _cwd = layouts.plan(history.layout_definition(self.win(), ws), "/")
+        self.assertEqual(len(panes), 3)
+
+    def test_a_workspace_without_screens_has_no_layout_and_an_empty_pane_gets_a_shell(self):
+        from cmux_gtk import history, layouts
+        self.assertIsNone(history.layout_definition(self.win(), {**self.workspace(), "screens": []}).get("layout"))
+        ws = self.workspace()
+        ws["screens"][0]["panes"][0]["tabs"] = []
+        layouts.plan(history.layout_definition(self.win(), ws), "/")  # still valid
+
+    def test_reopen_recreates_the_layout_restores_the_record_and_forgets_the_entry_only_after_creation(self):
+        from cmux_gtk import history
+        win = self.win()
+        history.remember_workspace(win, self.workspace())
+        history.reopen(win, ("workspace",))
+        commands = [c[0] for c in win.log]
+        self.assertEqual(commands[:2], ["terminal.list", "create-workspace"])
+        self.assertIn("apply-layout", commands)
+        self.assertEqual(win.state["workspaces"]["NEW"]["kanban"][0]["id"], "a")  # the board
+        self.assertEqual(win.state["closed"], [])  # created: the entry is used up
+        new_tabs = self.params(win, "new-tab")
+        self.assertEqual(sorted(p["cwd"] for p in new_tabs), ["/work/api/tests"])  # the second tab of the first pane
+        self.assertIn(("new-browser-tab", {"url": "https://example.test/docs", "pane": 101}), win.log)
+        self.assertIn(("select-workspace", {"index": 3}), win.log)
+
+    def test_still_running_terminals_are_put_back_instead_of_new_shells(self):
+        from cmux_gtk import history
+        win = self.win(alive=["term_11", "term_14"])
+        history.remember_workspace(win, self.workspace())
+        history.reopen(win, ("workspace",))
+        projected = {p["terminal"]: p for p in self.params(win, "terminal.project")}
+        self.assertEqual(sorted(projected), ["term_11", "term_14"])  # not term_12: it was not running
+        self.assertEqual(projected["term_11"]["destination_pane"], "pane_100")
+        self.assertEqual(projected["term_14"]["destination_pane"], "pane_102")
+        self.assertEqual({p["destination_workspace"] for p in projected.values()}, {"ws_new"})
+        closed = [c[1] for c in win.log if c[0] == "close-surface"]
+        self.assertEqual(sorted(closed), [200, 201, 202])  # 201: the browser pane's own placeholder; 200, 202: replaced by the revived terminals
+        self.assertTrue(all(c[2] is False for c in win.log if c[0] == "close-surface"))
+        self.assertEqual([p["cwd"] for p in self.params(win, "new-tab")], ["/work/api/tests"])  # term_12 is a fresh shell
+
+    def test_a_refused_projection_keeps_the_placeholder_shell_so_no_pane_is_left_empty(self):
+        from cmux_gtk import history
+        win = self.win(alive=["term_11"], project_ok=False)
+        history.remember_workspace(win, self.workspace())
+        history.reopen(win, ("workspace",))
+        self.assertEqual([c for c in win.log if c[0] == "close-surface"], [("close-surface", 201, False)])  # only the browser pane's
+        self.assertTrue(any("refused" in t for t in win.toasts))
+
+    def test_the_picker_lists_closed_workspaces_newest_first_with_what_each_holds(self):
+        from cmux_gtk import history
+        win = self.win()
+        history.remember_workspace(win, {**self.workspace(), "name": "First"})
+        history.remember_workspace(win, {**self.workspace(), "name": "Second"})
+        win.state["closed"].insert(0, {"kind": "terminal", "title": "t", "name": None, "cwd": None, "time": 1})
+        rows = history.closed_workspaces(win)
+        self.assertEqual([r["title"] for r in rows], ["Second", "First"])
+        self.assertIn("4 tabs", rows[0]["detail"])
+        self.assertIn("1 task", rows[0]["detail"])
+
+    def test_nothing_closed_says_so_one_reopens_at_once_and_several_ask_which(self):
+        from cmux_gtk import history
+        win = self.win()
+        history.choose_workspace(win)
+        self.assertEqual(win.toasts, ["No closed workspace to reopen"])
+        history.remember_workspace(win, self.workspace())
+        history.choose_workspace(win)
+        self.assertIn("create-workspace", [c[0] for c in win.log])  # the only one: no question
+        win = self.win()
+        history.remember_workspace(win, {**self.workspace(), "name": "A"})
+        history.remember_workspace(win, {**self.workspace(), "name": "B"})
+        with unittest.mock.patch.object(history, "ClosedWorkspacesDialog") as dialog:
+            history.choose_workspace(win)
+        self.assertEqual([r["title"] for r in dialog.call_args[0][1]], ["B", "A"])
+        self.assertEqual(win.log, [])  # nothing created until one is picked
+
+    def test_an_entry_with_an_unreadable_layout_still_reopens_with_its_board(self):
+        from cmux_gtk import history
+        win = self.win()
+        win.state["closed"] = [{"kind": "workspace", "title": "Old", "name": "Old", "cwd": "/work", "time": 1,
+                                "info": {"kanban": [{"id": "a", "title": "t", "column": "todo"}]},
+                                "layout": {"name": "Old", "layout": {"direction": "diagonal", "children": "nope"}}}]
+        history.choose_workspace(win)
+        self.assertIn("apply-layout", [c[0] for c in win.log])
+        self.assertEqual(win.state["workspaces"]["NEW"]["kanban"][0]["id"], "a")
+
+
+class KanbanKeepsWhatItCannotShowTest(unittest.TestCase):
+    """A card or a field this build does not understand (a newer build, a hand edit) is kept aside in the file, not deleted."""
+
+    def test_a_card_with_an_unknown_column_leaves_the_board_but_stays_in_the_file(self):
+        from cmux_gtk import kanban
+        odd = {"id": "x", "title": "from a newer build", "column": "review", "number": 2}
+        info = {"kanban": [{"id": "ok", "title": "good", "column": "todo", "number": 1}, odd, "not a card", {"id": 7}]}
+        shown = kanban.tasks(info)
+        self.assertEqual([t["id"] for t in shown], ["ok"])
+        self.assertEqual(info["kanban_rejected"], [odd, "not a card", {"id": 7}])
+        kanban.tasks(info)  # reading again adds nothing twice
+        self.assertEqual(len(info["kanban_rejected"]), 3)
+
+    def test_an_unknown_tag_or_priority_is_kept_in_the_cards_rejected_field(self):
+        from cmux_gtk import kanban
+        card = {"id": "c", "title": "t", "column": "todo", "number": 1, "priority": "asap", "tags": ["bug", "review", "bug"],
+                "result": "maybe", "created_at": "yesterday", "description": 42}
+        info = {"kanban": [card]}
+        (shown,) = kanban.tasks(info)
+        self.assertEqual((shown.get("priority"), shown.get("tags")), (None, ["bug"]))
+        self.assertEqual(shown["rejected"], {"priority": "asap", "tags": ["bug", "review", "bug"], "result": "maybe",
+                                             "created_at": "yesterday", "description": 42})
+        kanban.tasks(info)
+        self.assertEqual(shown["rejected"]["tags"], ["bug", "review", "bug"])  # the first original is the one kept
+
+    def test_the_cli_listing_does_not_show_the_kept_fields(self):
+        from cmux_gtk import tasks_cli
+        task = {"id": "c", "number": 1, "title": "t", "column": "todo", "rejected": {"tags": ["x"]}}
+        self.assertNotIn("rejected", tasks_cli.show(task))
 
 
 class KanbanTest(unittest.TestCase):
@@ -1001,14 +1269,23 @@ class KanbanTest(unittest.TestCase):
         self.assertFalse(kanban.resolve(info, task["id"], "maybe"))
         self.assertTrue(kanban.resolve(info, task["id"], "ok"))
         self.assertEqual((task["column"], task["tags"], task["result"]), ("done", ["bug"], "ok"))
-        kanban.toggle_tag(info, task["id"], "waiting")  # waiting again drops the old answer
+        self.assertIsNotNone(kanban.when(task, "resolved_at"))  # OK records when it was resolved
+        created = task["created_at"]
+        kanban.toggle_tag(info, task["id"], "waiting")  # waiting again drops the old answer and its time
         self.assertNotIn("result", task)
+        self.assertNotIn("resolved_at", task)
         self.assertTrue(kanban.resolve(info, task["id"], "failed"))
         self.assertEqual((task["column"], task["result"]), ("doing", "failed"))
+        self.assertNotIn("resolved_at", task)  # Failed only sends the card back: no resolution time
+        self.assertEqual(task["created_at"], created)
         self.assertTrue(kanban.clear_result(info, task["id"]))
         self.assertFalse(kanban.clear_result(info, task["id"]))
         task["result"] = "great"  # a hand edit
         self.assertNotIn("result", kanban.tasks(info)[0])
+        task.update(result="failed", resolved_at="2026-12-02T20:00:00-03:00")  # a time only an OK answer can have
+        self.assertNotIn("resolved_at", kanban.tasks(info)[0])
+        task.update(result="ok", resolved_at="yesterday")  # not a time
+        self.assertNotIn("resolved_at", kanban.tasks(info)[0])
 
     def test_board_follows_the_active_workspace(self):
         """Switching workspaces shows the other workspace's tasks, never a mix."""
@@ -1164,7 +1441,29 @@ class KanbanTest(unittest.TestCase):
         self.assertEqual((info["kanban"][0]["column"], info["kanban"][0]["result"], "tags" in info["kanban"][0]), ("done", "ok", False))
         self.assertTrue(saved)
         panel.refresh(force=True)
+        resolved = f"Resolved {kanban.date_text(info['kanban'][0], 'resolved_at')} {kanban.time_text(info['kanban'][0], 'resolved_at')}"
+        shown = [w.get_label() for w in self.walk(panel.columns) if isinstance(w, Gtk.Label)]
+        self.assertIn(resolved, shown)  # the card shows when it was resolved, and when it was created
+        self.assertIn("Created 02/12/2026 17:20", shown)
+        details = [w.get_label() for w in self.walk(panel.details(info["kanban"][0])) if isinstance(w, Gtk.Label)]
+        self.assertIn(resolved.removeprefix("Resolved "), details)
         self.assertEqual([w for w in self.walk(panel.columns) if isinstance(w, Gtk.Button) and w.get_label() in ("✓ OK", "✗ Failed")], [])
+
+    def test_a_closed_card_shows_three_lines_of_its_description_and_the_eye_shows_all(self):
+        from gi.repository import Gtk, Pango
+
+        from cmux_gtk import kanban
+        panel, info, _saved = self.panel()
+        task = kanban.add(info, "long note")
+        text = "\n".join(f"line {n} " + "word " * 30 for n in range(1, 9))  # Pango limits lines per paragraph, so breaks matter
+        kanban.set_description(info, task["id"], text)
+        panel.refresh()
+        preview = next(w for w in self.walk(panel.columns) if isinstance(w, Gtk.Label) and w.get_lines() == 3)
+        self.assertEqual(preview.get_ellipsize(), Pango.EllipsizeMode.END)
+        one_line = Gtk.Label(label="x", css_classes=list(preview.get_css_classes())).measure(Gtk.Orientation.VERTICAL, 260)[1]
+        self.assertLessEqual(preview.measure(Gtk.Orientation.VERTICAL, 260)[1], 3 * one_line)  # closed: three lines at most
+        whole = [w for w in self.walk(panel.details(task)) if isinstance(w, Gtk.Label) and w.get_label() == task["description"]]
+        self.assertEqual([w.get_lines() for w in whole], [-1])  # the eye: the text as written, no line limit
 
     def test_the_tasks_pin_locks_the_panels_width(self):
         from types import SimpleNamespace
@@ -1234,6 +1533,467 @@ class KanbanTest(unittest.TestCase):
         self.assertFalse(kanban.set_description(info, "missing", "x"))
         info["kanban"][0]["description"] = 42
         self.assertNotIn("description", kanban.tasks(info)[0])
+
+class StateSafetyTest(unittest.TestCase):
+    """The state file holds boards people rely on: an unreadable file is kept aside, and a window never undoes what the
+    CLI or an agent wrote. Everything here runs on temporary files."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="cmux-gtk-state-")
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.path = os.path.join(self.dir, "main.json")
+
+    def backups(self):
+        return sorted(n for n in os.listdir(self.dir) if ".corrupt-" in n)
+
+    def test_an_unreadable_file_is_copied_aside_before_it_is_replaced(self):
+        from cmux_gtk.store import JsonFile
+        broken = '{"workspaces": {"k": {"kanban": [ {"id": "a", "title": "precious"'
+        for content in (broken, "[1, 2]", ""):
+            for n in self.backups():
+                os.remove(os.path.join(self.dir, n))
+            with open(self.path, "w") as f:
+                f.write(content)
+            with unittest.mock.patch("builtins.print"):
+                JsonFile(self.path, {"workspaces": {}}).save()
+            self.assertEqual([open(os.path.join(self.dir, n)).read() for n in self.backups()], [content], content)
+            self.assertEqual(json.load(open(self.path)), {"workspaces": {}})
+
+    def test_a_readable_file_leaves_no_backup_and_two_breakages_keep_two_copies(self):
+        from cmux_gtk.store import JsonFile
+        state = JsonFile(self.path, {"workspaces": {}})
+        state.save()
+        state.save()
+        self.assertEqual(self.backups(), [])
+        for text in ("{broken one", "{broken two"):
+            with open(self.path, "w") as f:
+                f.write(text)
+            with unittest.mock.patch("builtins.print"):
+                state.save()
+        self.assertEqual(sorted(open(os.path.join(self.dir, n)).read() for n in self.backups()), ["{broken one", "{broken two"])
+
+    def test_the_cli_lock_and_the_window_share_one_lock_file(self):
+        from cmux_gtk import store
+        with store.locked(self.path):
+            self.assertTrue(os.path.exists(self.path + ".lock"))
+
+    def merged(self, mine, base, disk):
+        from cmux_gtk.store import merge_disk
+        changed = merge_disk(mine, base, disk)
+        return changed, mine, base
+
+    def test_what_someone_else_wrote_is_taken_where_this_window_changed_nothing(self):
+        board = [{"id": "a", "title": "one", "column": "todo"}]
+        added = board + [{"id": "b", "title": "agent card", "column": "todo"}]
+        mine = {"k": {"kanban": board, "color": "#111"}}
+        base = {"k": {"kanban": board, "color": "#111"}}
+        disk = {"k": {"kanban": added, "color": "#111", "root": "/work"}, "new": {"kanban": added}}
+        changed, mine, base = self.merged(mine, base, disk)
+        self.assertTrue(changed)
+        self.assertEqual(mine["k"]["kanban"], added)  # the agent's card survives this window's save
+        self.assertEqual(mine["k"]["root"], "/work")  # a field this window never knew
+        self.assertEqual(mine["new"]["kanban"], added)  # a record only the disk has
+        self.assertEqual(base["k"]["kanban"], added)  # now part of what this window knows
+
+    def test_a_change_made_in_this_window_wins_and_other_boards_are_still_merged(self):
+        old = [{"id": "a", "title": "one", "column": "todo"}]
+        moved = [{"id": "a", "title": "one", "column": "doing"}]
+        theirs = [{"id": "a", "title": "one", "column": "done"}]
+        mine = {"k": {"kanban": moved}, "other": {"kanban": old}}
+        base = {"k": {"kanban": old}, "other": {"kanban": old}}
+        disk = {"k": {"kanban": theirs}, "other": {"kanban": old + [{"id": "z", "title": "z", "column": "todo"}]}}
+        _changed, mine, _base = self.merged(mine, base, disk)
+        self.assertEqual(mine["k"]["kanban"], moved)  # both edited the same board: the window's own edit is kept
+        self.assertEqual(len(mine["other"]["kanban"]), 2)
+
+    def test_a_field_removed_on_disk_is_removed_here_only_when_unchanged_here(self):
+        mine = {"k": {"kanban": [1], "pinned": True}}
+        base = {"k": {"kanban": [1], "pinned": True}}
+        changed, mine, _base = self.merged(mine, base, {"k": {"kanban": [1]}})
+        self.assertTrue(changed)
+        self.assertNotIn("pinned", mine["k"])
+
+    def test_merging_ignores_a_malformed_disk_and_never_raises(self):
+        for disk in (None, [], {"k": "text"}, {"k": None}):
+            mine, base = {"k": {"kanban": [1]}}, {"k": {"kanban": [1]}}
+            from cmux_gtk.store import merge_disk
+            self.assertFalse(merge_disk(mine, base, disk))
+            self.assertEqual(mine, {"k": {"kanban": [1]}})
+
+    def test_a_card_moved_in_the_window_and_a_card_added_by_an_agent_to_the_same_board_both_survive(self):
+        old = [{"id": "a", "title": "one", "column": "todo"}, {"id": "gone", "title": "x", "column": "todo"}]
+        mine = {"k": {"kanban": [{"id": "a", "title": "one", "column": "doing"}, {"id": "gone", "title": "x", "column": "todo"}]}}
+        base = {"k": {"kanban": old}}
+        agent = [{"id": "gone", "title": "x", "column": "done"}, {"id": "a", "title": "one", "column": "todo"},
+                 {"id": "b", "title": "agent card", "column": "todo"}]
+        _changed, mine, _base = self.merged(mine, base, {"k": {"kanban": agent}})
+        cards = {c["id"]: c for c in mine["k"]["kanban"]}
+        self.assertEqual(cards["a"]["column"], "doing")  # moved here: this window's version
+        self.assertEqual(cards["gone"]["column"], "done")  # moved only by the agent: the agent's version
+        self.assertIn("b", cards)  # added by the agent
+        self.assertEqual(len(cards), 3)
+
+    def test_a_card_deleted_here_is_not_brought_back_and_one_deleted_elsewhere_goes(self):
+        card = lambda i: {"id": i, "title": i, "column": "todo"}
+        mine = {"k": {"kanban": [card("keep"), card("theirs-deleted")]}}  # "mine-deleted" was removed in this window
+        base = {"k": {"kanban": [card("keep"), card("mine-deleted"), card("theirs-deleted")]}}
+        disk = {"k": {"kanban": [card("keep"), card("mine-deleted")]}}
+        _changed, mine, _base = self.merged(mine, base, disk)
+        self.assertEqual([c["id"] for c in mine["k"]["kanban"]], ["keep"])
+
+    def test_random_interleavings_of_window_and_cli_never_lose_a_card(self):
+        import random
+        from types import SimpleNamespace
+
+        from cmux_gtk import kanban, store
+        from cmux_gtk.window import Window
+        for seed in range(25):
+            rng = random.Random(seed)
+            for n in self.backups():
+                os.remove(os.path.join(self.dir, n))
+            with open(self.path, "w") as f:
+                json.dump({"workspaces": {"k": {"kanban": []}}}, f)
+            win = SimpleNamespace(state=store.JsonFile(self.path, {"workspaces": {}}), tasks_changed=lambda: None, closed=False)
+            win.state_base = json.loads(json.dumps(win.state["workspaces"]))
+            win.sync_from_disk = Window.sync_from_disk.__get__(win)
+            added, deleted = set(), set()
+            for step in range(60):
+                op = rng.choice(["cli_add", "cli_move", "cli_delete", "win_add", "win_move", "win_delete", "win_save", "win_sync"])
+                if op.startswith("cli"):
+                    with store.locked(self.path):
+                        cli = store.JsonFile(self.path, {"workspaces": {}})
+                        info = cli["workspaces"]["k"]
+                        if op == "cli_add":
+                            added.add(kanban.add(info, f"cli{step}", "todo")["id"])
+                        elif kanban.tasks(info):
+                            card = rng.choice(kanban.tasks(info))
+                            if op == "cli_move":
+                                kanban.move(info, card["id"], rng.choice(kanban.COLUMN_IDS))
+                            else:
+                                deleted.add(card["id"])
+                                kanban.delete(info, card["id"])
+                        cli.save()
+                elif op.startswith("win"):
+                    info = win.state["workspaces"]["k"]
+                    if op == "win_add":
+                        added.add(kanban.add(info, f"win{step}", "todo")["id"])
+                        Window.save_state(win)
+                    elif op in ("win_move", "win_delete") and kanban.tasks(info):
+                        card = rng.choice(kanban.tasks(info))
+                        if op == "win_move":
+                            kanban.move(info, card["id"], rng.choice(kanban.COLUMN_IDS))
+                        else:
+                            deleted.add(card["id"])
+                            kanban.delete(info, card["id"])
+                        Window.save_state(win)
+                    elif op == "win_save":
+                        Window.save_state(win)
+                    else:
+                        win.sync_from_disk()
+                json.load(open(self.path))  # the file is valid JSON after every single step
+            Window.save_state(win)
+            on_disk = {c["id"] for c in json.load(open(self.path))["workspaces"]["k"]["kanban"]}
+            self.assertEqual((seed, sorted((added - deleted) - on_disk)), (seed, []), "a card that was never deleted is gone")
+            self.assertFalse(self.backups())
+
+    def test_the_window_save_keeps_a_card_the_cli_wrote_after_the_window_last_looked(self):
+        from types import SimpleNamespace
+
+        from cmux_gtk import kanban, store
+        from cmux_gtk.window import Window
+        with open(self.path, "w") as f:
+            json.dump({"workspaces": {"k": {"kanban": []}}}, f)
+        with unittest.mock.patch.object(store.GLib, "get_user_state_dir", return_value=self.dir):
+            window_state = store.JsonFile(self.path, {"workspaces": {}})
+            win = SimpleNamespace(state=window_state, state_base=json.loads(json.dumps(window_state["workspaces"])),
+                                  tasks_changed=lambda: None, closed=False)
+            win.sync_from_disk = Window.sync_from_disk.__get__(win)
+            cli_state = store.JsonFile(self.path, {"workspaces": {}})  # `cmux-gtk tasks add` in another process
+            kanban.add(cli_state["workspaces"]["k"], "added by an agent", "todo")
+            cli_state.save()
+            Window.save_state(win)  # any save of the window, before its file monitor reacted
+        self.assertEqual([t["title"] for t in json.load(open(self.path))["workspaces"]["k"]["kanban"]], ["added by an agent"])
+
+
+class RecoverBoardTest(unittest.TestCase):
+    def win(self):
+        from types import SimpleNamespace
+
+        from cmux_gtk.window import Window
+        cards = lambda n: [{"id": f"o{i}", "title": f"old {i}", "column": "todo", "number": i + 1} for i in range(n)]
+        live = {"id": 1, "key": "k-live", "name": "Live", "screens": []}
+        state = {"workspaces": {"k-live": {"kanban": [{"id": "m", "title": "mine", "column": "todo", "number": 1}]},
+                                "k-gone": {"kanban": cards(2)}, "k-empty": {"color": "#fff"}}}
+        win = SimpleNamespace(state=state, tree={"workspaces": [live]}, toasts=[], saved=[], changed=[])
+        win.toast, win.save_state, win.tasks_changed = win.toasts.append, lambda: win.saved.append(1), lambda: win.changed.append(1)
+        win.active_ws = lambda: live
+        win.workspace_title = lambda ws: ws["name"]
+        win.workspace_info = lambda key: state["workspaces"].setdefault(key, {})
+        return win
+
+    def test_only_boards_with_cards_of_missing_workspaces_are_offered(self):
+        from cmux_gtk import history
+        self.assertEqual(history.orphan_boards(self.win()), [("k-gone", 2)])
+
+    def test_recovering_adds_a_copy_saves_and_redraws_and_keeps_the_orphan(self):
+        import copy
+
+        from cmux_gtk import history
+        win = self.win()
+        before = copy.deepcopy(win.state["workspaces"]["k-gone"])
+        history.recover_board(win, "k-gone")
+        self.assertEqual([t["title"] for t in win.state["workspaces"]["k-live"]["kanban"]], ["mine", "old 0", "old 1"])
+        self.assertEqual((len(win.saved), len(win.changed)), (1, 1))
+        self.assertEqual(win.state["workspaces"]["k-gone"], before)
+        self.assertIn("2 tasks", win.toasts[-1])
+
+    def test_without_an_open_workspace_nothing_changes(self):
+        from cmux_gtk import history
+        win = self.win()
+        win.active_ws = lambda: None
+        history.recover_board(win, "k-gone")
+        self.assertEqual(win.saved, [])
+        self.assertEqual(len(win.state["workspaces"]["k-live"]["kanban"]), 1)
+
+    def test_every_action_has_a_handler(self):
+        from cmux_gtk.actions import ACTIONS
+        from cmux_gtk.window import Window
+        family = re.compile(r"(workspace|tab)-\d|(focus|resize)-(left|right|up|down)")  # dispatched by run_action itself
+        missing = [n for n, _l, _a in ACTIONS if not family.fullmatch(n) and not hasattr(Window, "act_" + n.replace("-", "_"))]
+        self.assertEqual(missing, [])
+
+
+class BrowserHelpersTest(unittest.TestCase):
+    def test_popups_only_open_web_pages(self):
+        from cmux_gtk import browser
+        for ok in ("https://a.test/x", "http://localhost:3000", "about:blank", "HTTPS://A.TEST"):
+            self.assertTrue(browser.popup_allowed(ok), ok)
+        for bad in ("file:///etc/passwd", "javascript:alert(1)", "data:text/html,x", "ssh://h", "", None, "view-source:https://a.test"):
+            self.assertFalse(browser.popup_allowed(bad), bad)
+
+    def test_download_names_never_overwrite_and_never_leave_the_folder(self):
+        from cmux_gtk import browser
+        taken = {"/d/a.txt", "/d/a (1).txt"}
+        self.assertEqual(browser.download_path("/d", "a.txt", taken.__contains__), "/d/a (2).txt")
+        self.assertEqual(browser.download_path("/d", "b.txt", taken.__contains__), "/d/b.txt")
+        self.assertEqual(browser.download_path("/d", "../../etc/passwd", taken.__contains__), "/d/passwd")
+        self.assertEqual(browser.download_path("/d", "", taken.__contains__), "/d/download")
+        self.assertEqual(browser.download_path("/d", "..", taken.__contains__), "/d/download")
+        self.assertEqual(browser.download_path("/d", "archive.tar.gz", {"/d/archive.tar.gz"}.__contains__), "/d/archive.tar (1).gz")
+
+    def test_the_error_page_escapes_everything_and_offers_a_retry_only_for_web_addresses(self):
+        from cmux_gtk import browser
+        page = browser.error_page('https://x.test/?q=<script>alert(1)</script>', "Could not connect <b>now</b>")
+        self.assertNotIn("<script>", page)
+        self.assertNotIn("<b>now", page)
+        self.assertIn("&lt;script&gt;", page)
+        self.assertIn("Try again", page)
+        self.assertNotIn("Try again", browser.error_page("file:///etc/passwd", "no"))
+        self.assertIn("Continue anyway", browser.error_page("https://localhost:8443/", "bad certificate", can_continue=True))
+        self.assertNotIn("Continue anyway", browser.error_page("https://localhost:8443/", "bad certificate"))
+
+    def test_only_local_hosts_may_be_continued_past_a_certificate_error(self):
+        from cmux_gtk import browser
+        for ok in ("https://localhost:8443/a", "https://127.0.0.1/", "https://[::1]:9/"):
+            self.assertTrue(browser.may_continue_past_tls(ok), ok)
+        for bad in ("https://example.com/", "https://localhost.evil.test/", "https://127.0.0.1.evil.test/", "", None):
+            self.assertFalse(browser.may_continue_past_tls(bad), bad)
+
+    def test_tls_problems_are_described_in_words(self):
+        from cmux_gtk import browser
+        self.assertEqual(browser.tls_reason(["no-flags", "unknown-ca", "expired"]),
+                         "The site's security certificate is not trusted: the issuer is not known, it has expired.")
+        self.assertEqual(browser.tls_reason(["no-flags"]), "The site's security certificate is not trusted.")
+        self.assertIn("mystery", browser.tls_reason(["mystery"]))  # a flag from a newer GLib is shown, not hidden
+
+    def test_cancelled_and_policy_failures_do_not_get_an_error_page(self):
+        import gi
+        gi.require_version("WebKit", "6.0")
+        from gi.repository import GLib, WebKit
+
+        from cmux_gtk import browser
+        make = lambda quark, code: GLib.Error.new_literal(quark, "m", int(code))
+        self.assertTrue(browser.ignorable_failure(make(WebKit.NetworkError.quark(), WebKit.NetworkError.CANCELLED)))
+        self.assertTrue(browser.ignorable_failure(make(WebKit.PolicyError.quark(), WebKit.PolicyError.FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE)))
+        self.assertFalse(browser.ignorable_failure(make(WebKit.NetworkError.quark(), WebKit.NetworkError.FAILED)))
+
+    def test_permission_prompts_name_the_site_and_the_thing_asked_for(self):
+        from cmux_gtk import browser
+        self.assertEqual(browser.permission_text("GeolocationPermissionRequest", "https://maps.test"), "maps.test wants to know your location.")
+        self.assertIn("camera", browser.permission_text("UserMediaPermissionRequest", "https://meet.test", video=True))
+        self.assertIn("microphone", browser.permission_text("UserMediaPermissionRequest", "https://meet.test", audio=True))
+        self.assertIsNone(browser.permission_text("PointerLockPermissionRequest", "https://g.test"))  # not asked about: denied
+
+    def test_mobile_mode_sets_a_phone_user_agent_and_a_narrow_view_and_off_restores_both(self):
+        from cmux_gtk import browser
+        agent, width = browser.device_profile(True)
+        self.assertIn("Mobile", agent)
+        self.assertLessEqual(width, 430)
+        self.assertEqual(browser.device_profile(False), (None, -1))
+
+    def test_cookie_import_can_be_limited_to_a_domain(self):
+        from cmux_gtk import browser
+        cookies = [(".example.com", "a", "1", "/", 10, True, False, 0), ("www.other.test", "b", "2", "/", 10, False, False, 0),
+                   ("example.com", "c", "3", "/", 10, False, False, 0)]
+        self.assertEqual([c[1] for c in browser.filter_cookies(cookies, "example.com")], ["a", "c"])
+        self.assertEqual(len(browser.filter_cookies(cookies, "")), 3)
+        self.assertEqual(len(browser.filter_cookies(cookies, "  ")), 3)
+        self.assertEqual(browser.filter_cookies(cookies, "nomatch"), [])
+
+    def encrypt(self, key, plain):
+        from cryptography.hazmat.primitives import padding
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        padder = padding.PKCS7(128).padder()
+        data = padder.update(plain) + padder.finalize()
+        encryptor = Cipher(algorithms.AES(key), modes.CBC(b" " * 16)).encryptor()
+        return encryptor.update(data) + encryptor.finalize()
+
+    def test_chromium_values_decrypt_with_v10_and_v11_keys_and_the_v24_host_hash(self):
+        import hashlib
+
+        from cmux_gtk import browser
+        k10, k11 = browser.derive_key("peanuts"), browser.derive_key("from-keyring")
+        keys = {b"v10": k10, b"v11": k11}
+        self.assertEqual(browser.decrypt_cookie(b"v10" + self.encrypt(k10, b"secret"), keys, ".a.test", 20), "secret")
+        self.assertEqual(browser.decrypt_cookie(b"v11" + self.encrypt(k11, "pässword".encode()), keys, ".a.test", 20), "pässword")
+        hashed = hashlib.sha256(b".a.test").digest() + b"value"
+        self.assertEqual(browser.decrypt_cookie(b"v10" + self.encrypt(k10, hashed), keys, ".a.test", 24), "value")
+        self.assertIsNone(browser.decrypt_cookie(b"v10" + self.encrypt(k10, hashed), keys, ".other.test", 24))  # host mismatch
+        self.assertIsNone(browser.decrypt_cookie(b"v10" + self.encrypt(k11, b"x"), keys, ".a.test", 20))  # wrong key
+        self.assertIsNone(browser.decrypt_cookie(b"v99" + b"x" * 16, keys, ".a.test", 20))  # unknown scheme
+        self.assertIsNone(browser.decrypt_cookie(b"v10" + b"short", keys, ".a.test", 20))  # damaged
+
+
+class ClosedWorkspaceTest(unittest.TestCase):
+    """Closing a workspace must not lose what it holds: its Tasks board and settings come back with Reopen Closed Workspace."""
+
+    BOARD = [{"id": "a1", "number": 1, "title": "one", "column": "todo", "tags": ["bug"]},
+             {"id": "b2", "number": 2, "title": "two", "column": "done"}]
+    WS = {"id": 5, "key": "old", "name": "API NF", "screens": []}
+    CREATED = {"ok": True, "data": {"key": "new", "index": 2, "workspace": 9}}
+
+    def win(self, create_reply=None):
+        """A window stand-in whose create-workspace call answers with `create_reply` (None: never answers)."""
+        from types import SimpleNamespace
+
+        from cmux_gtk.window import Window
+        sent, toasts = [], []
+        state = {"workspaces": {"old": {"kanban": self.BOARD, "checklist": ["x"], "color": "#f76b15", "pinned": True,
+                                        "description": "notes"}}}
+
+        def call(cmd, cb=None, **params):
+            sent.append((cmd, params))
+            if cmd == "create-workspace" and cb and create_reply is not None:
+                cb(create_reply)
+        request = lambda op, cb=None, **p: cb({"ok": True, "result": []}) if op == "terminal.list" else None  # nothing still runs
+        win = SimpleNamespace(state=state, sent=sent, toasts=toasts, ctl=SimpleNamespace(call=call, request=request),
+                              toast=toasts.append, save_state=lambda: None, target_pane=lambda: 1, refresh=lambda: None, surfaces={},
+                              workspace_title=lambda ws: ws["name"], meta=SimpleNamespace(summary=lambda ws: ("/home/me",)))
+        win.workspace_info = Window.workspace_info.__get__(win)
+        return win
+
+    def test_reopen_brings_back_the_board_and_settings_without_touching_the_old_record(self):
+        from cmux_gtk import history
+        win = self.win(self.CREATED)
+        history.remember_workspace(win, self.WS)
+        history.reopen(win, ("workspace",))
+        new = win.state["workspaces"]["new"]
+        self.assertEqual(new["kanban"], self.BOARD)
+        self.assertEqual((new["checklist"], new["color"], new["pinned"], new["description"]), (["x"], "#f76b15", True, "notes"))
+        self.assertIsNot(new["kanban"], win.state["workspaces"]["old"]["kanban"])  # a copy: editing one never edits the other
+        self.assertEqual(win.state["workspaces"]["old"]["kanban"], self.BOARD)  # nothing is deleted
+
+    def test_reopen_without_a_saved_record_still_restores_color_and_description(self):
+        from cmux_gtk import history
+        win = self.win(self.CREATED)
+        win.state["closed"] = [{"kind": "workspace", "name": "Old", "cwd": None, "color": "#112233", "description": "d", "time": 1}]
+        history.reopen(win, ("workspace",))
+        self.assertEqual((win.state["workspaces"]["new"]["color"], win.state["workspaces"]["new"]["description"]), ("#112233", "d"))
+
+    def test_a_failed_reopen_keeps_the_closed_entry(self):
+        from cmux_gtk import history
+        win = self.win({"ok": False, "error": "no room"})
+        history.remember_workspace(win, self.WS)
+        history.reopen(win, ("workspace",))
+        self.assertEqual(win.toasts, ["no room"])
+        self.assertEqual([e["kind"] for e in win.state["closed"]], ["workspace"])  # can be tried again
+
+    def test_closing_tabs_never_pushes_a_closed_workspace_out_of_the_list(self):
+        from cmux_gtk import history
+        win = self.win()
+        history.remember_workspace(win, self.WS)
+        for n in range(history.LIMIT + 10):
+            history.push(win, {"kind": "terminal", "title": f"t{n}", "name": None, "cwd": None})
+        kinds = [e["kind"] for e in win.state["closed"]]
+        self.assertEqual(kinds.count("workspace"), 1)
+        self.assertEqual(kinds.count("terminal"), history.LIMIT)
+
+    def test_a_burst_of_url_changes_writes_the_state_once_and_closing_flushes_it(self):
+        from types import SimpleNamespace
+
+        from cmux_gtk.window import Window
+        saves, timers = [], []
+        win = SimpleNamespace(state_save_pending=0, save_state=lambda: saves.append(1))
+        win.flush_state = Window.flush_state.__get__(win)
+        with unittest.mock.patch("cmux_gtk.window.GLib.timeout_add", lambda ms, fn: timers.append(fn) or len(timers)), \
+                unittest.mock.patch("cmux_gtk.window.GLib.source_remove") as remove:
+            for _ in range(5):  # redirects and single-page apps change the URL in bursts
+                Window.save_state_soon(win)
+            self.assertEqual((len(timers), saves), (1, []))  # one timer, nothing written yet
+            timers[0]()  # GLib calls the bound method with no argument
+            self.assertEqual(saves, [1])
+            Window.save_state_soon(win)  # a new burst after the write starts a new timer
+            self.assertEqual(len(timers), 2)
+            Window.flush_pending_state(win)  # closing the window: nothing may stay unwritten
+            self.assertEqual((saves, win.state_save_pending), ([1, 1], 0))
+            remove.assert_called_once()
+
+    PTY = {"surface": 1, "kind": "pty", "terminal_id": "t1", "terminal_resource_id": "term_1"}
+    FULL = {**WS, "screens": [{"panes": [{"id": 3, "tabs": [PTY, {**PTY, "surface": 2, "terminal_id": "t2", "terminal_resource_id": "term_2"},
+                                                            {"surface": 3, "kind": "browser"}]}]}]}
+
+    def test_the_close_dialog_says_what_ends_and_what_is_kept(self):
+        from cmux_gtk import history
+        win = self.win()
+        win.settings = {"close_workspace_keeps_terminals": False}
+        note = history.close_note(win, self.FULL)
+        self.assertIn("2 terminals will end", note)
+        self.assertIn("2 tasks", note)
+        self.assertIn("Reopen Closed Workspace", note)
+
+    def test_the_close_dialog_says_terminals_keep_running_when_the_setting_is_on(self):
+        from cmux_gtk import history
+        win = self.win()
+        win.settings = {"close_workspace_keeps_terminals": True}
+        note = history.close_note(win, self.FULL)
+        self.assertIn("2 terminals keep running", note)
+        self.assertNotIn("will end", note)
+
+    def closing(self, keeps):
+        from cmux_gtk.window import Window
+        win = self.win()
+        win.settings = {"close_workspace_keeps_terminals": keeps}
+        requests = []
+        win.ctl.request = lambda op, cb=None, **p: requests.append((op, p))
+        win.tab_pinned = lambda tab: False
+        win.ws_by_id = lambda ident: self.FULL
+        Window.close_workspace(win, 5)
+        return win, requests
+
+    def test_closing_a_workspace_keeps_its_terminals_running_by_default(self):
+        win, requests = self.closing(True)
+        self.assertEqual(requests, [])  # no terminal.close: nothing the person had running is ended
+        self.assertIn(("close-workspace", {"workspace": 5}), win.sent)
+        self.assertEqual([e["kind"] for e in win.state["closed"]], ["workspace"])
+
+    def test_with_the_setting_off_closing_ends_the_terminals_as_on_the_mac(self):
+        _win, requests = self.closing(False)
+        self.assertEqual(sorted(p["terminal"] for _op, p in requests), ["term_1", "term_2"])
+
+    def test_the_setting_exists_and_defaults_to_keeping(self):
+        from cmux_gtk.store import SETTINGS_DEFAULTS
+        self.assertIs(SETTINGS_DEFAULTS["close_workspace_keeps_terminals"], True)
+
 
 if __name__ == "__main__":
     unittest.main()

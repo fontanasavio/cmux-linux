@@ -2,8 +2,10 @@
 
 Tasks live in the session's state file under the workspace's durable key (`workspace_info(ws_key(ws))["kanban"]`),
 beside the workspace's status and checklist, which this board leaves alone. Each task has a `number` and a `created_at`
-time; a column lists its tasks oldest first, so the order is the order of creation.
+time; a column lists its tasks oldest first, so the order is the order of creation. A Waiting task answered OK also gets
+a `resolved_at` time; one answered Failed goes back to In progress and gets none.
 """
+import copy
 import uuid
 from datetime import datetime
 
@@ -33,10 +35,11 @@ def now():
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-def when(task):
-    """The task's creation time as a local aware datetime; None for a card made before times were recorded."""
+def when(task, key="created_at"):
+    """The task's `created_at` (or `resolved_at`) time as a local aware datetime; None for a card made before times
+    were recorded, or not resolved."""
     try:
-        value = datetime.fromisoformat(task["created_at"])
+        value = datetime.fromisoformat(task[key])
     except (KeyError, TypeError, ValueError):
         return None
     return value.astimezone()
@@ -47,30 +50,46 @@ def valid_number(value):
 
 
 def tasks(info):
-    """The workspace's valid tasks, dropping malformed entries a hand edit may have left, and numbering the ones
-    made before numbers existed in the order they are stored."""
+    """The workspace's valid tasks, and numbering the ones made before numbers existed in the order they are stored.
+    What this build cannot show is kept, never deleted: a card it does not understand (a newer build, a hand edit) goes
+    to the record's `kanban_rejected`, and a field value it replaces is kept in the card's `rejected`."""
     raw = info.get("kanban")
     if not isinstance(raw, list):
         return []
     clean = [t for t in raw if isinstance(t, dict) and isinstance(t.get("id"), str) and isinstance(t.get("title"), str)
              and t.get("column") in COLUMN_IDS]
     if len(clean) != len(raw):
+        kept = info.setdefault("kanban_rejected", [])
+        kept.extend(t for t in raw if t not in clean and t not in kept)  # aside in the file, not on the board
         info["kanban"] = clean
+
+    def keep(task, field):
+        task.setdefault("rejected", {}).setdefault(field, copy.deepcopy(task[field]))
     for t in clean:
         if "priority" in t and t["priority"] not in PRIORITY_IDS:
+            keep(t, "priority")
             del t["priority"]  # an unknown level from a hand edit: the task stays, without a priority
         if "tags" in t:
             known = [tag for tag in TAG_IDS if isinstance(t["tags"], list) and tag in t["tags"]]
             if known != t["tags"]:  # unknown, duplicate or misordered tags from a hand edit
+                if not isinstance(t["tags"], list) or any(tag not in TAG_IDS for tag in t["tags"]):
+                    keep(t, "tags")
                 t["tags"] = known
             if not known:
                 del t["tags"]
         if "description" in t and not (isinstance(t["description"], str) and t["description"].strip()):
+            if not isinstance(t["description"], str):
+                keep(t, "description")
             del t["description"]  # empty or not text from a hand edit
         if "created_at" in t and when(t) is None:
+            keep(t, "created_at")
             del t["created_at"]  # not a time
         if "result" in t and t["result"] not in RESULT_IDS:
+            keep(t, "result")
             del t["result"]
+        if "resolved_at" in t and (t.get("result") != "ok" or when(t, "resolved_at") is None):
+            keep(t, "resolved_at")
+            del t["resolved_at"]  # only an OK answer is a resolution, and it needs a real time
     following = max((t["number"] for t in clean if valid_number(t.get("number"))), default=0) + 1
     for t in clean:
         if not valid_number(t.get("number")):
@@ -98,6 +117,41 @@ def add(info, title, col="todo"):
     task = {"id": uuid.uuid4().hex[:12], "title": title, "column": col, "number": number, "created_at": now()}
     info["kanban"] = existing + [task]
     return task
+
+
+def orphans(workspaces, live_keys):
+    """Boards of workspaces that no longer exist: [(key, valid task count)], biggest first. Nothing is read destructively."""
+    found = []
+    for key, info in workspaces.items():
+        if key in live_keys or not isinstance(info, dict):
+            continue
+        count = len(tasks(copy.deepcopy(info)))
+        if count:
+            found.append((key, count))
+    return sorted(found, key=lambda item: -item[1])
+
+
+def adopt(info, source):
+    """Add a copy of `source`'s cards to `info`'s board, numbered after the existing ones; `source` is never changed.
+    A card already there (same id and title) is skipped, so adopting twice adds nothing; the same id with other content
+    gets a new id. Returns how many were added."""
+    existing = tasks(info)
+    have = {(t["id"], t["title"]) for t in existing}
+    ids = {t["id"] for t in existing}
+    number = max((t["number"] for t in existing), default=0)
+    added = []
+    for card in sorted(tasks(copy.deepcopy(source)), key=order_key):
+        if (card["id"], card["title"]) in have:
+            continue
+        if card["id"] in ids:
+            card["id"] = uuid.uuid4().hex[:12]
+        number += 1
+        card["number"] = number
+        ids.add(card["id"])
+        added.append(card)
+    if added:
+        info["kanban"] = existing + added
+    return len(added)
 
 
 def find(info, task_id):
@@ -146,13 +200,20 @@ def toggle_tag(info, task_id, tag):
     if not task["tags"]:
         del task["tags"]
     if tag == "waiting" and "waiting" in have:
-        task.pop("result", None)  # waiting again: the last answer no longer applies
+        forget_answer(task)  # waiting again: the last answer no longer applies
     return True
 
 
+def forget_answer(task):
+    """Drop a Waiting card's last answer: the result and, for an OK, the time it was resolved."""
+    task.pop("result", None)
+    task.pop("resolved_at", None)
+
+
 def resolve(info, task_id, result):
-    """A Waiting card got its answer. OK moves it to Done and Failed back to In progress; either way it stops waiting
-    and keeps the result. False for a card that is not waiting."""
+    """A Waiting card got its answer. OK moves it to Done and records the time it was resolved; Failed sends it back to
+    In progress and records no time. Either way it stops waiting and keeps the result. False for a card that is not
+    waiting."""
     task = find(info, task_id)
     if task is None or result not in RESULT_IDS or "waiting" not in task.get("tags", []):
         return False
@@ -163,12 +224,17 @@ def resolve(info, task_id, result):
         del task["tags"]
     task["result"] = result
     task["column"] = "done" if result == "ok" else "doing"
+    if result == "ok":
+        task["resolved_at"] = now()
     return True
 
 
 def clear_result(info, task_id):
     task = find(info, task_id)
-    return task is not None and task.pop("result", None) is not None
+    had = task is not None and "result" in task
+    if had:
+        forget_answer(task)
+    return had
 
 
 def delete(info, task_id):
@@ -186,14 +252,21 @@ def move(info, task_id, col):
     return True
 
 
-def date_text(task):
-    created = when(task)
-    return created and created.strftime("%d/%m/%Y")
+def date_text(task, key="created_at"):
+    moment = when(task, key)
+    return moment and moment.strftime("%d/%m/%Y")
 
 
-def time_text(task):
-    created = when(task)
-    return created and created.strftime("%H:%M")
+def time_text(task, key="created_at"):
+    moment = when(task, key)
+    return moment and moment.strftime("%H:%M")
+
+
+def stamps(task, wide):
+    """The caption lines of a card: when it was created (a list row shows that beside its title) and, once an OK
+    answered it, when it was resolved."""
+    keys = [("Resolved", "resolved_at")] if wide else [("Created", "created_at"), ("Resolved", "resolved_at")]
+    return [f"{name} {date_text(task, key)} {time_text(task, key)}" for name, key in keys if when(task, key)]
 
 
 class KanbanPanel(Gtk.Box):
@@ -353,8 +426,11 @@ class KanbanPanel(Gtk.Box):
             text.append(self.chips(task))
             text.append(title)
             if description:
-                text.append(Gtk.Label(label=description, xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
-                                      lines=4, ellipsize=Pango.EllipsizeMode.END, css_classes=["dim-label", "caption"]))
+                # Pango counts `lines` per paragraph, so the breaks go: the eye shows the text as written
+                text.append(Gtk.Label(label=" ".join(description.split()), xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                                      lines=3, ellipsize=Pango.EllipsizeMode.END, css_classes=["dim-label", "caption"]))
+        for line in stamps(task, wide):
+            text.append(Gtk.Label(label=line, xalign=0, wrap=True, css_classes=["dim-label", "caption"]))
         if waiting:  # the card's answer comes back from here: OK finishes it, Failed sends it back to work
             answer = Gtk.Box(spacing=4)
             for result, label, css in (("ok", "✓ OK", "resolve-ok"), ("failed", "✗ Failed", "resolve-failed")):
@@ -434,8 +510,9 @@ class KanbanPanel(Gtk.Box):
         box.append(head)
         facts = Gtk.Grid(column_spacing=12, row_spacing=2)
         status = dict(COLUMNS)[task["column"]]
+        resolved = [("Resolved", f"{date_text(task, 'resolved_at')} {time_text(task, 'resolved_at')}")] if when(task, "resolved_at") else []
         for row, (name, value) in enumerate((("Date", date_text(task) or "before dates were recorded"),
-                                             ("Time", time_text(task) or "—"), ("Status", status))):
+                                             ("Time", time_text(task) or "—"), *resolved, ("Status", status))):
             facts.attach(Gtk.Label(label=name, xalign=0, css_classes=["dim-label"]), 0, row, 1, 1)
             facts.attach(Gtk.Label(label=value, xalign=0), 1, row, 1, 1)
         box.append(facts)

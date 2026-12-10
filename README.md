@@ -93,8 +93,13 @@ single-instance identity.
   permission requests follow the same switches); Ctrl+Super+U puts the current one back as oldest unread and
   jumps to the next.
 - Browser tabs with address bar, back/forward/reload, developer tools and find; Ctrl+click a link in a terminal.
-  Downloads go to the Downloads folder. Import Logins from Another Browser copies the cookies of Firefox, Chrome,
-  Chromium, Brave or Edge (Chromium browsers' cookies are decrypted with their key from the desktop keyring).
+  A page that does not load shows why (with Try again; a local https address with a self-signed certificate also offers
+  Continue anyway, for that tab session only). Camera, microphone, location and notification requests ask first.
+  Sign-in popups (window.open) open as a real popup tied to the page; a clicked new-window link opens a tab, web
+  addresses only. The phone button sends a phone user agent in a 390 px view; Ctrl+wheel zooms, Ctrl+P prints, the
+  site icon shows in the address bar. Downloads go to the Downloads folder, with a Show in Folder button when done.
+  Import Logins from Another Browser copies the cookies of Firefox, Chrome, Chromium, Brave or Edge (Chromium browsers'
+  cookies are decrypted with their key from the desktop keyring), all sites or one (`github.com`), read off the UI thread.
 - Drop files on a terminal to type their quoted paths; in an SSH workspace they are uploaded to the host first.
 - Right sidebar (Ctrl+Alt+B) with these modes:
   - Dock: terminals and browsers beside the main area, with the same splits and tabs, kept per workspace. A project's
@@ -122,7 +127,16 @@ single-instance identity.
     [--column] [--priority none|urgent|high|medium|low] [--tags a,b|""] [--description]`, `move ID COLUMN`,
     `resolve ID ok|failed` (answers a Waiting task: ok moves it to done, failed back to doing), `delete ID`;
     an id may be a unique prefix. Columns: todo, doing, done. Tags: feature, bug, idea, doubt, waiting.
-- Closing a tab ends its terminal, as on macOS. Reopen Last Closed brings back the tab, browser or workspace in the
+    To let an agent use it, add to its CLAUDE.md / AGENTS.md: "The cmux Tasks board of this workspace is managed with
+    `cmux-gtk tasks` (run `cmux-gtk tasks --help`): `list --json`, `add "title" --column todo`, `move ID doing|done`,
+    `update ID --description …`, `resolve ID ok|failed` for a card tagged waiting. Do not edit the state file by hand."
+- Closing a tab ends its terminal, as on macOS. Closing a workspace leaves its terminals running by default (Settings,
+  Workspaces: turn it off to end them as on macOS); the confirmation says which. Reopen Closed Workspace lists the closed
+  ones (one is reopened at once) and rebuilds the splits, tabs, folders and URLs, puts back every terminal that is still
+  running with its process and screen, and restores the Tasks board, checklist, color and description (only the main screen
+  of a workspace is rebuilt). Recover Tasks Board… (palette) and `cmux-gtk tasks orphans` / `adopt KEY` copy the board of a
+  workspace that no longer exists into this one; the original is never deleted. A state file that cannot be read is copied
+  to `main.json.corrupt-<time>` before it is replaced. Reopen Last Closed brings back the tab, browser or workspace in the
   same place; Terminals Without a Tab lists terminals the server still runs unseen and puts them back into a tab.
 - `cmux.json` (project `cmux.json` or `.cmux/cmux.json`, and `~/.config/cmux/cmux.json`): `command` entries,
   `workspace` layouts (splits, terminals with commands, browsers, env, setup, color, `restart`), `actions` (command,

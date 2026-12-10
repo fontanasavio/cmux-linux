@@ -32,6 +32,7 @@ ACTIONS = [
     ("reopen-closed", "Reopen Last Closed", ["<Ctrl><Shift><Alt>t"]),
     ("reopen-closed-workspace", "Reopen Closed Workspace", []),
     ("unplaced-terminals", "Terminals Without a Tab…", []),
+    ("recover-tasks", "Recover Tasks Board…", []),
     ("next-tab", "Next Tab", ["<Ctrl>Tab", "<Ctrl>Page_Down"]),
     ("previous-tab", "Previous Tab", ["<Ctrl><Shift>ISO_Left_Tab", "<Ctrl>Page_Up"]),
     # Split panes

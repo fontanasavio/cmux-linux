@@ -1,4 +1,5 @@
 """The main window: workspace sidebar, split panes with tab bars, find bar, notifications, and every action."""
+import copy
 import json
 import os
 import re
@@ -25,7 +26,7 @@ from .search import SearchPanel
 from .panes import detach, parse_payload
 from .settings import SettingsDialog, accel_label
 from .sidebar import COLORS, WorkspaceRow, short_path
-from .store import state_file
+from .store import locked, merge_disk, state_file
 from .terminal import Term
 
 DEFAULT_NAME = re.compile(r"^(workspace-)?\d+$")
@@ -78,7 +79,8 @@ class Window(Adw.ApplicationWindow):
         super().__init__(application=app, title="cmux", default_width=1320, default_height=840)
         self.app, self.session, self.path, self.settings = app, session, path, app.settings
         self.state = state_file(session)
-        self.state_reload = 0
+        self.state_base = copy.deepcopy(self.state["workspaces"])  # what the disk held when this window last looked
+        self.state_reload = self.state_save_pending = 0
         # `cmux-gtk tasks` (and an agent) edits the state file from outside; follow it so the board updates live.
         self.state_monitor = Gio.File.new_for_path(self.state.path).monitor_file(Gio.FileMonitorFlags.NONE, None)
         self.state_monitor.connect("changed", self.on_state_file)
@@ -571,10 +573,15 @@ class Window(Adw.ApplicationWindow):
             self.status("No workspaces", "Create one with the + button or Ctrl+Shift+N.", ("New Workspace", self.act_new_workspace))
         else:
             self.status("Empty workspace", "This workspace has no terminals.", ("New Terminal", lambda: self.ctl.call(
-                "apply-layout", workspace=ws["id"], layout={"type": "leaf", **({"cwd": c} if (c := self.workspace_root(ws) or self.meta.summary(ws)[0]) else {})})))
+                "apply-layout", workspace=ws["id"], layout={"type": "leaf", "cwd": self.terminal_dir(ws)})))
 
-    def toast(self, text):
-        self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(text, -1), timeout=3))
+    def toast(self, text, action=None):
+        """A short message; `action` is an optional (button label, callback)."""
+        toast = Adw.Toast(title=GLib.markup_escape_text(text, -1), timeout=3 if action is None else 8)
+        if action is not None:
+            toast.set_button_label(action[0])
+            toast.connect("button-clicked", lambda _t: action[1]())
+        self.toasts.add_toast(toast)
 
     # Lookups -------------------------------------------------------------
 
@@ -679,26 +686,21 @@ class Window(Adw.ApplicationWindow):
         if not self.state_reload:  # one reload per burst of events: a save is a write, a rename and a hint
             self.state_reload = GLib.timeout_add(120, self.reload_tasks)
 
-    def reload_tasks(self):
-        """Take the boards from the state file; everything else in it is this window's own and stays."""
-        self.state_reload = 0
-        if self.closed:
-            return GLib.SOURCE_REMOVE
+    def sync_from_disk(self):
+        """Take what `cmux-gtk tasks` or an agent wrote to the state file since this window last looked (store.merge_disk
+        decides field by field and board by card). True when something changed."""
         try:
             with open(self.state.path, encoding="utf-8") as f:
                 disk = json.load(f)["workspaces"]
         except (OSError, ValueError, KeyError, TypeError):
+            return False
+        return merge_disk(self.state["workspaces"], self.state_base, disk)
+
+    def reload_tasks(self):
+        self.state_reload = 0
+        if self.closed:
             return GLib.SOURCE_REMOVE
-        mine, changed = self.state["workspaces"], False
-        for key, info in disk.items():
-            board = info.get("kanban") if isinstance(info, dict) else None
-            if mine.get(key, {}).get("kanban") != board:
-                changed = True
-                if board is None:
-                    mine[key].pop("kanban")
-                else:
-                    mine.setdefault(key, {})["kanban"] = board
-        if changed:
+        if self.sync_from_disk():
             self.tasks_changed()
         return GLib.SOURCE_REMOVE
 
@@ -767,10 +769,13 @@ class Window(Adw.ApplicationWindow):
         history.reopen(self)
 
     def act_reopen_closed_workspace(self):
-        history.reopen(self, ("workspace",))
+        history.choose_workspace(self)
 
     def act_unplaced_terminals(self):
         history.show_unplaced(self)
+
+    def act_recover_tasks(self):
+        history.show_orphan_boards(self)
 
     def focused_widget(self):
         return self.surfaces.get(self.focused)
@@ -804,7 +809,30 @@ class Window(Adw.ApplicationWindow):
         return self.state["workspaces"].setdefault(key, {})
 
     def save_state(self):
-        self.state.save()
+        """Under the lock `cmux-gtk tasks` takes: first fold in what it wrote since this window last looked, so this save
+        never undoes it, then write."""
+        with locked(self.state.path):
+            changed = self.sync_from_disk()
+            self.state.save()
+            self.state_base = copy.deepcopy(self.state["workspaces"])
+        if changed:
+            self.tasks_changed()
+
+    def save_state_soon(self):
+        """URL changes come in bursts (redirects, single-page apps): one write after a quiet second, not one each."""
+        if not self.state_save_pending:
+            self.state_save_pending = GLib.timeout_add(1000, self.flush_state)
+
+    def flush_state(self):
+        self.state_save_pending = 0
+        self.save_state()
+        return GLib.SOURCE_REMOVE
+
+    def flush_pending_state(self):
+        """Closing the window: a write still waiting for its timer happens now."""
+        if self.state_save_pending:
+            GLib.source_remove(self.state_save_pending)
+            self.flush_state()
 
     def tab_title(self, tab):
         widget = self.surfaces.get(tab["surface"])
@@ -1223,8 +1251,7 @@ class Window(Adw.ApplicationWindow):
         ws = self.ws_by_id(ident)
         if ws is None:
             return
-        dialog = Adw.AlertDialog(heading="Close workspace?",
-                                 body=f"“{self.workspace_title(ws)}” and every terminal in it will be closed.")
+        dialog = Adw.AlertDialog(heading="Close workspace?", body=history.close_note(self, ws))
         dialog.add_response("cancel", "Cancel")
         dialog.add_response("close", "Close Workspace")
         dialog.set_response_appearance("close", Adw.ResponseAppearance.DESTRUCTIVE)
@@ -1236,11 +1263,8 @@ class Window(Adw.ApplicationWindow):
     def new_tab(self, pane, command=None):
         """A new tab starts at the size of the tab it sits behind, so the shell's first prompt is drawn for that grid.
         `command` is typed into it once it starts."""
-        params = {"pane": pane}
         ws = self.active_ws()
-        cwd = (ws and self.workspace_root(ws)) or self.meta.cwd.get(self.focused)
-        if cwd:
-            params["cwd"] = cwd
+        params = {"pane": pane, "cwd": self.terminal_dir(ws)}
         shown = current_tab(self.pane_data(pane))
         widget = shown and self.surfaces.get(shown["surface"])
         if isinstance(widget, Term) and widget.size:
@@ -1267,9 +1291,9 @@ class Window(Adw.ApplicationWindow):
         shown = current_tab(data)
         if shown is None or len(data.get("tabs", [])) < 2:
             ws = self.active_ws()
-            root = ws and self.workspace_root(ws)
-            if root and shown is not None and self.meta.cwd.get(shown["surface"]) != root:
-                # `split` has no cwd and starts in the pane's directory: replace that starter with a terminal in the root
+            root = self.terminal_dir(ws)
+            if shown is not None and self.meta.cwd.get(shown["surface"]) != root:
+                # `split` has no cwd and starts in the pane's directory: replace that starter with a terminal in `root`
                 return self.ctl.call("split", lambda msg: self.fill_new_pane(msg, lambda new, done: self.ctl.call(
                     "new-tab", lambda r: (self.bootstrap(r, ws), done(r)), pane=new, cwd=root)), pane=pane, dir=direction)
             return self.ctl.call("split", lambda msg: self.bootstrap(msg, ws), pane=pane, dir=direction)
@@ -1317,13 +1341,14 @@ class Window(Adw.ApplicationWindow):
         self.ctl.request("terminal.close", closed, idempotency_key=close_key(tab), terminal=tab["terminal_resource_id"])
 
     def close_workspace(self, ident, done=None, remember=True):
-        """close-workspace keeps its terminals running unplaced; end them first, then remove the workspace."""
+        """close-workspace keeps its terminals running unplaced. By default they stay that way (Terminals Without a Tab,
+        and Reopen Closed Workspace puts them back); with the setting off they are ended first, as on macOS."""
         ws = self.ws_by_id(ident)
         if ws and remember and any(self.tab_pinned(t) for _p, t in tabs_of(ws)):
             return self.toast(f"“{self.workspace_title(ws)}” has pinned tabs: unpin them to close it")
         if ws and remember:
             history.remember_workspace(self, ws)
-        for _pane, tab in tabs_of(ws) if ws else []:
+        for _pane, tab in tabs_of(ws) if ws and not (remember and self.settings["close_workspace_keeps_terminals"]) else []:
             if tab["kind"] == "pty" and tab.get("terminal_resource_id"):
                 self.ctl.request("terminal.close", lambda _r: None, idempotency_key=close_key(tab), terminal=tab["terminal_resource_id"])
         self.ctl.call("close-workspace", done, workspace=ident)
@@ -1383,22 +1408,19 @@ class Window(Adw.ApplicationWindow):
         self.queue_render()
 
     def workspace_root(self, ws):
-        """The folder the workspace started in, where its new terminals open; None until one of its terminals reported."""
-        root = self.state["workspaces"].get(ws_key(ws), {}).get("root")
+        """The folder the user pinned for the workspace's new terminals; None when none is pinned or it is gone."""
+        root = self.state["workspaces"].get(ws_key(ws), {}).get("pinned_root")
         return root if root and os.path.isdir(root) else None
 
-    def note_root(self, surface, cwd):
-        """The first directory a workspace's terminal reports is where the workspace started."""
-        loc = cwd and locate(self.tree, surface)
-        if loc and not self.workspace_root(loc[0]):
-            self.workspace_info(ws_key(loc[0]))["root"] = cwd
-            self.save_state()
+    def terminal_dir(self, ws):
+        """Where a new terminal opens: the workspace's pinned folder, otherwise always the home folder."""
+        return (ws and self.workspace_root(ws)) or os.path.expanduser("~")
 
     def on_ws_set_root(self, ident):
         ws = self.ws_by_id(ident)
         cwd = ws and self.meta.summary(ws)[0]
         if cwd:
-            self.workspace_info(ws_key(ws))["root"] = cwd
+            self.workspace_info(ws_key(ws))["pinned_root"] = cwd
             self.save_state()
             self.toast(f"New terminals open in {short_path(cwd)}")
 
@@ -1595,7 +1617,9 @@ class Window(Adw.ApplicationWindow):
         if group is None:
             return
         dialog = Adw.AlertDialog(heading=f"Delete “{group.get('name')}”?",
-                                 body=f"Its {len(members)} workspaces and every terminal in them will be closed.")
+                                 body=f"Its {len(members)} workspaces will be closed. " + (
+                                     "Their terminals keep running (see Terminals Without a Tab) and each workspace can come back with Reopen Closed Workspace."
+                                     if self.settings["close_workspace_keeps_terminals"] else "Every terminal in them will end."))
         dialog.add_response("cancel", "Cancel")
         dialog.add_response("delete", "Delete Group")
         dialog.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
@@ -2086,6 +2110,7 @@ class Window(Adw.ApplicationWindow):
         self.queue_render()
 
     def on_close_request(self, _window):
+        self.flush_pending_state()
         self.closed = True
         self.state_monitor.cancel()
         if self.ctl:
