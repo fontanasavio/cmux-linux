@@ -38,7 +38,9 @@ def start_server(session, path, ready):
     if exe is None:
         return ready()  # the window reports the missing socket
     try:
-        Gio.Subprocess.new([exe, "server", "start", "--session", session], Gio.SubprocessFlags.STDOUT_SILENCE)
+        launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.STDOUT_SILENCE)
+        launcher.set_cwd(os.path.expanduser("~"))  # a terminal the server starts without a cwd opens here, not where cmux-gtk was run from
+        launcher.spawnv([exe, "server", "start", "--session", session])
     except GLib.Error as e:
         print(f"cmux: cannot start {exe}: {e.message}", file=sys.stderr)
         return ready()  # the window reports the missing session

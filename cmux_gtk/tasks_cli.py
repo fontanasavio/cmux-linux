@@ -4,7 +4,7 @@ The board lives in the session's state file; the running window watches that fil
 Run inside a cmux terminal, the workspace is the one holding that terminal; elsewhere pass --workspace (name, `ws_…` id or key).
 """
 import argparse
-import fcntl
+import copy
 import json
 import os
 import socket
@@ -12,7 +12,7 @@ import sys
 
 from . import kanban
 from .conn import socket_path, tabs_of, ws_key
-from .store import state_file
+from .store import locked, state_file
 
 
 def list_workspaces(path):
@@ -70,6 +70,8 @@ def apply(info, task, args):
         kanban.set_priority(info, task["id"], level)  # argparse already limited the choices
     if getattr(args, "tags", None) is not None:
         tags = parse_tags(args.tags)
+        if "waiting" in tags and "waiting" not in task.get("tags", []):
+            kanban.forget_answer(task)  # waiting again: the last answer no longer applies
         if tags:
             task["tags"] = tags
         else:
@@ -87,23 +89,26 @@ def run(args):
     session = args.session or os.path.basename(socket_env).removesuffix(".sock") or "main"
     path = socket_env if socket_env and not args.session else socket_path(session)
     try:
-        ws = pick_workspace(list_workspaces(path), args.workspace, os.environ.get("CMUX_TUI_TERMINAL_ID"))
+        every = list_workspaces(path)
+        live = {ws_key(w) for w in every}
+        ws = pick_workspace(every, args.workspace, os.environ.get("CMUX_TUI_TERMINAL_ID"))
     except (OSError, ValueError) as e:
         sys.exit(f"cmux tasks: cannot read the session {session!r}: {e}")
     state = state_file(session)
-    os.makedirs(os.path.dirname(state.path), exist_ok=True)
-    with open(state.path + ".lock", "w") as lock:  # a CLI read-modify-write is atomic against other CLI calls
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with locked(state.path):  # a CLI read-modify-write is atomic against other CLI calls and the window's own saves
         state = state_file(session)  # read again under the lock
         info = state["workspaces"].setdefault(ws_key(ws), {})
+        args.workspaces, args.live = state["workspaces"], live
         out = args.verb_run(info, args)
-        if args.verb != "list":
+        if args.verb not in ("list", "orphans"):
             state.save()
     return out
 
 
 def show(task):
-    return {k: task[k] for k in ("id", "title", "column", "priority", "tags", "description") if k in task}
+    return {k: task[k] for k in ("id", "number", "title", "column", "created_at", "resolved_at", "priority", "tags",
+                                 "result", "description")
+            if k in task}
 
 
 def do_list(info, args):
@@ -112,10 +117,11 @@ def do_list(info, args):
         return json.dumps([show(t) for t in tasks], ensure_ascii=False, indent=1)
     lines = []
     for col, label in kanban.COLUMNS:
-        rows = [t for t in tasks if t["column"] == col]
+        rows = [t for t in kanban.column(info, col) if t in tasks]  # oldest first, as on the board
         if rows:
             lines.append(f"{label}:")
-            lines += [f"  {t['id']}  {t['title']}" + "".join(f" [{x}]" for x in [t.get("priority"), *t.get("tags", [])] if x)
+            lines += [f"  {t['id']}  #{t['number']}  {t['title']}"
+                      + "".join(f" [{x}]" for x in [t.get("priority"), *t.get("tags", []), t.get("result") and f"result: {t['result']}"] if x)
                       for t in rows]
     return "\n".join(lines) or "(no tasks)"
 
@@ -133,9 +139,29 @@ def do_update(info, args):
     return "ok"
 
 
+def do_resolve(info, args):
+    task = find_task(info, args.id)
+    if not kanban.resolve(info, task["id"], args.result):
+        sys.exit(f"cmux tasks: task {task['id']} is not tagged waiting, so it has no answer to record")
+    return "ok"
+
+
 def do_move(info, args):
     kanban.move(info, find_task(info, args.id)["id"], args.column)
     return "ok"
+
+
+def do_orphans(info, args):
+    found = kanban.orphans(args.workspaces, args.live)
+    return "\n".join(f"{key}  {count} task{'s' if count != 1 else ''}" for key, count in found) or "(no orphan boards)"
+
+
+def do_adopt(info, args):
+    source = args.workspaces.get(args.key)
+    if args.key in args.live or not isinstance(source, dict) or not kanban.tasks(copy.deepcopy(source)):
+        sys.exit(f"cmux tasks: {args.key!r} is not an orphan board (see `cmux-gtk tasks orphans`)")
+    added = kanban.adopt(info, source)
+    return f"{added} task{'s' if added != 1 else ''} added"
 
 
 def do_delete(info, args):
@@ -174,10 +200,19 @@ def parser():
     s.add_argument("--column", choices=cols)
     fields(s)
     s.set_defaults(verb_run=do_update)
+    s = sub.add_parser("resolve", parents=[common], help="answer a waiting task: ok moves it to done, failed back to doing")
+    s.add_argument("id")
+    s.add_argument("result", choices=kanban.RESULT_IDS)
+    s.set_defaults(verb_run=do_resolve)
     s = sub.add_parser("move", parents=[common], help="move a task to a column")
     s.add_argument("id")
     s.add_argument("column", choices=cols)
     s.set_defaults(verb_run=do_move)
+    s = sub.add_parser("orphans", parents=[common], help="list boards of workspaces that no longer exist")
+    s.set_defaults(verb_run=do_orphans)
+    s = sub.add_parser("adopt", parents=[common], help="add a copy of an orphan board's tasks to this workspace; the orphan stays")
+    s.add_argument("key", help="an orphan board key from `orphans`")
+    s.set_defaults(verb_run=do_adopt)
     s = sub.add_parser("delete", parents=[common], help="delete a task")
     s.add_argument("id")
     s.set_defaults(verb_run=do_delete)

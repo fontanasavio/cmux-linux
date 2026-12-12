@@ -1,0 +1,11 @@
+[Unit]
+Description=Painel de Tasks do cmux no celular (servidor web, 127.0.0.1)
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/share/cmux-tasks-web/venv/bin/python -B %h/Documents/cmux-linux/cmux-tui/frontends/gtk/web/server.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

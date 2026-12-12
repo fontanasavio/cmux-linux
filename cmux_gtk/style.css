@@ -51,6 +51,10 @@ paned > separator { min-width: 1px; min-height: 1px; background: alpha(@window_f
 .cmux-sidebar row.workspace.group-header { margin-top: 6px; }
 .group-chevron, .group-add { min-width: 20px; min-height: 20px; padding: 0; }
 .group-add { opacity: 0; }
+/* The kill switch is dim until the row is hovered or selected, so a column of them does not shout. */
+.ws-kill { min-width: 20px; min-height: 20px; padding: 0; opacity: 0.3; }
+row.workspace:hover .ws-kill, row.workspace:selected .ws-kill { opacity: 0.75; }
+.ws-kill:hover { opacity: 1; color: var(--destructive-color); }
 row.workspace.group-header:hover .group-add { opacity: 0.8; }
 
 /* Find in Directory panel (the Mac app's right sidebar search). */
@@ -90,3 +94,11 @@ row.workspace.group-header:hover .group-add { opacity: 0.8; }
 .status-chip.tag-doubt { background: alpha(#8b8d98, 0.4); }
 .status-chip.tag-waiting { background: transparent; color: #ffb224; box-shadow: inset 0 0 0 1px #ffb224; }
 .kanban-card.waiting { background: alpha(#ffb224, 0.06); }
+.status-chip.task-number { background: alpha(@window_fg_color, 0.08); font-weight: 600; }
+.status-chip.result-ok { background: alpha(@success_color, 0.35); }
+.status-chip.result-failed { background: alpha(@error_color, 0.35); }
+.kanban-card button.resolve-ok, .kanban-card button.resolve-failed { min-height: 22px; padding: 0 8px; font-weight: 600; }
+.kanban-card button.resolve-ok { color: @success_color; }
+.kanban-card button.resolve-failed { color: @error_color; }
+.kanban-fold { padding: 0 2px; }
+.tasks-pin:checked { background: alpha(var(--accent-color), 0.22); color: var(--accent-color); }

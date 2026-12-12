@@ -1,0 +1,12 @@
+[Unit]
+Description=Túnel do painel de Tasks (cloudflared) e endereço no KV do Pages
+After=tasks-web.service network-online.target
+Requires=tasks-web.service
+
+[Service]
+ExecStart=/usr/bin/python3 -B %h/Documents/cmux-linux/cmux-tui/frontends/gtk/web/tunnel.py
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
