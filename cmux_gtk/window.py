@@ -1486,9 +1486,21 @@ class Window(Adw.ApplicationWindow):
         root = self.state["workspaces"].get(ws_key(ws), {}).get("pinned_root")
         return root if root and os.path.isdir(root) else None
 
+    def start_root(self, ws):
+        """The folder the workspace's first terminal reported (note_root); None until one did or when it is gone."""
+        root = self.state["workspaces"].get(ws_key(ws), {}).get("root")
+        return root if root and os.path.isdir(root) else None
+
+    def note_root(self, surface, cwd):
+        """The first directory a workspace's terminal reports is where the workspace started."""
+        loc = cwd and locate(self.tree, surface)
+        if loc and not self.start_root(loc[0]):
+            self.workspace_info(ws_key(loc[0]))["root"] = cwd
+            self.save_state()
+
     def terminal_dir(self, ws):
-        """Where a new terminal opens: the workspace's pinned folder, otherwise always the home folder."""
-        return (ws and self.workspace_root(ws)) or os.path.expanduser("~")
+        """Where a new terminal opens: the pinned folder, else the folder the workspace started in, else home."""
+        return (ws and (self.workspace_root(ws) or self.start_root(ws))) or os.path.expanduser("~")
 
     def on_ws_set_root(self, ident):
         ws = self.ws_by_id(ident)
