@@ -79,8 +79,8 @@ single-instance identity.
   `+` for a new workspace in the group; Ctrl+Shift+N inside a group adds after the current one.
 - Panes with tab bars: new terminal, new browser, split right/down (a pane with several tabs moves the shown tab into
   the split); drag tabs between panes; double-click to rename, middle-click to close. Drag dividers to resize.
-  New terminals and splits open in the folder the workspace started in (the first directory one of its terminals
-  reported); the card's Open New Terminals in the Current Folder moves that folder.
+  New terminals and splits open in the folder the workspace's first terminal reported, or in `~` until one did; the
+  card's Open New Terminals in the Current Folder pins another folder, which wins.
 - Pin Tab (tab right-click menu): the tab shows a pin instead of its close button, Close Tab, middle-click, Close Other
   Tabs and Close Workspace leave it alone, and the server's idle-close policy for its terminal is cleared.
   A terminal whose attach stream the server drops (`detached` without a reason, as when a fast program like Codex

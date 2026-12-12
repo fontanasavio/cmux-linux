@@ -704,7 +704,7 @@ class WorkspaceCardsTest(unittest.TestCase):
                               toast=lambda text: sent.append(("toast", text)), save_state=lambda: sent.append(("save",)),
                               queue_render=lambda: None, tab_title=lambda tab: f"tab {tab['surface']}",
                               workspace_title=lambda ws: ws["name"], ws_by_id=lambda i: next(w for w in tree["workspaces"] if w["id"] == i))
-        for name in ("tab_pinned", "workspace_root", "terminal_dir", "workspace_info", "close_tab", "close_surface"):
+        for name in ("tab_pinned", "workspace_root", "start_root", "note_root", "terminal_dir", "workspace_info", "close_tab", "close_surface"):
             setattr(win, name, getattr(Window, name).__get__(win))
         return win
 
@@ -738,6 +738,27 @@ class WorkspaceCardsTest(unittest.TestCase):
         shutil.rmtree(pinned)
         win.state["workspaces"]["k"]["pinned_root"] = pinned
         self.assertEqual(win.terminal_dir(ws), home)  # a deleted pinned folder falls back to home
+
+    def test_the_first_folder_a_terminal_reports_becomes_the_workspace_start_folder(self):
+        from cmux_gtk.window import Window
+        home, start, other = os.path.expanduser("~"), tempfile.mkdtemp(), tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, start, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, other, ignore_errors=True)
+        tab = {"surface": 1, "kind": "pty", "terminal_id": "t1", "terminal_resource_id": "term_1"}
+        ws = {"id": 7, "key": "k", "name": "W", "screens": [{"panes": [{"id": 3, "active_tab": 0, "tabs": [tab]}]}]}
+        win = self.window({"workspaces": [ws]})
+        self.assertEqual(win.terminal_dir(ws), home)  # nothing reported yet
+        win.note_root(1, start)
+        win.note_root(1, other)  # only the first report counts
+        win.note_root(99, other)  # a surface outside every workspace is ignored
+        self.assertEqual(win.state["workspaces"]["k"]["root"], start)
+        self.assertEqual(win.terminal_dir(ws), start)
+        self.assertIsNone(win.workspace_root(ws))  # it is not a pinned folder
+        win.state["workspaces"]["k"]["pinned_root"] = other
+        self.assertEqual(win.terminal_dir(ws), other)  # a pinned folder wins
+        win.state["workspaces"]["k"].pop("pinned_root")
+        shutil.rmtree(start)
+        self.assertEqual(win.terminal_dir(ws), home)  # a deleted start folder falls back to home
 
     def test_a_pinned_tab_is_not_closed_by_tab_or_workspace_commands(self):
         from cmux_gtk.window import Window
