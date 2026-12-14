@@ -459,6 +459,57 @@ class HelperTest(unittest.TestCase):
         feed.set_hook(False)
         self.assertCountEqual(json.load(open(path))["hooks"]["PermissionRequest"], [bash_only, theirs, prompt])
 
+    def test_the_server_starts_without_a_vte_version(self):
+        """Its shells must not run VTE's shell integration: with Ghostty's it printed "__ghostty_preexec_hook; }"."""
+        from cmux_gtk import app
+        launcher = unittest.mock.MagicMock()
+        with unittest.mock.patch.object(app, "reachable", return_value=False), \
+                unittest.mock.patch.object(app.Gio.SubprocessLauncher, "new", return_value=launcher), \
+                unittest.mock.patch.object(app.GLib, "timeout_add"), \
+                unittest.mock.patch.dict(os.environ, {"CMUX_TUI_BIN": "/bin/true", "VTE_VERSION": "8400"}):
+            app.start_server("s", "/nonexistent.sock", lambda: None)
+        launcher.unsetenv.assert_called_once_with("VTE_VERSION")
+        self.assertEqual(launcher.spawnv.call_args[0][0], ["/bin/true", "server", "start", "--session", "s"])
+
+    def test_claude_code_hears_about_the_tasks_board_only_in_a_cmux_terminal(self):
+        import json
+        import subprocess
+        import sys
+
+        from cmux_gtk import agent_hint, feed
+        script = os.path.join(os.path.dirname(os.path.abspath(feed.__file__)), "agent_hint.py")
+        run = lambda env: subprocess.run([sys.executable, script], input='{"source": "startup"}', capture_output=True,
+                                         text=True, env={"PATH": os.environ["PATH"], **env}, timeout=10)
+        inside = run({"CMUX_TUI_SOCKET": "/run/x/main.sock"})
+        context = json.loads(inside.stdout)["hookSpecificOutput"]
+        self.assertEqual((inside.returncode, context["hookEventName"]), (0, "SessionStart"))
+        self.assertIn("cmux-gtk tasks", context["additionalContext"])
+        outside = run({})
+        self.assertEqual((outside.returncode, outside.stdout), (0, ""))  # any other terminal: nothing at all
+        self.assertIsNone(agent_hint.output({}))
+
+        home = tempfile.mkdtemp(prefix="cmux-gtk-claude-")
+        self.addCleanup(shutil.rmtree, home, True)
+        path = os.path.join(home, "settings.json")
+        theirs = {"matcher": "*", "hooks": [{"type": "command", "command": "node ecc-session-start.js"}]}
+        with open(path, "w") as f:
+            json.dump({"model": "x", "hooks": {"SessionStart": [theirs]}}, f)
+        self.addCleanup(setattr, feed, "CLAUDE_SETTINGS", feed.CLAUDE_SETTINGS)
+        feed.CLAUDE_SETTINGS = path
+        feed.set_hint_hook(True)
+        feed.set_hint_hook(True)  # twice: still one entry
+        entries = json.load(open(path))["hooks"]["SessionStart"]
+        self.assertEqual((len(entries), entries[0]), (2, theirs))
+        self.assertTrue(feed.hint_hook_installed())
+        command = entries[1]["hooks"][0]["command"]
+        self.assertIn("|| true", command)  # never a failing hook, even once the app is gone
+        self.assertEqual(subprocess.run(command.replace("agent_hint.py", "gone.py"), shell=True).returncode, 0)
+        feed.set_hint_hook(False)
+        self.assertEqual(json.load(open(path)), {"model": "x", "hooks": {"SessionStart": [theirs]}})
+        os.unlink(path)
+        feed.set_hint_hook(False)  # no settings file and nothing to remove: none is created
+        self.assertFalse(os.path.exists(path))
+
     def test_a_desktop_notification_answers_a_plan_like_its_card(self):
         from cmux_gtk import feed
         calls = []
@@ -2219,6 +2270,35 @@ class EndProcessesTest(unittest.TestCase):
             listing.return_value, end.return_value = leftover, [41]
             Window.sweep(win, ["term_x"])
             self.assertEqual(toasts, ["1 process would not stop: check them with a task manager"])
+
+    def test_quit_and_end_everything_closes_each_terminal_before_stopping_the_server(self):
+        """server stop alone leaves the terminals running: each is closed first, then the server stops, leftovers end, cmux quits."""
+        from types import SimpleNamespace
+
+        from cmux_gtk.window import Window
+        order, replies = [], []
+        win = SimpleNamespace(path="/run/x/main.sock", app=SimpleNamespace(quit=lambda: order.append("quit")))
+        win.ctl = SimpleNamespace(request=lambda op, cb=None, **p: (order.append((op, p["terminal"])), replies.append(cb)))
+
+        class Now:
+            def __init__(self, target, daemon=None):
+                self.target = target
+
+            def start(self):
+                self.target()
+        with unittest.mock.patch("cmux_gtk.window.threading.Thread", Now), \
+                unittest.mock.patch("cmux_gtk.window.GLib.idle_add", lambda f, *a: f(*a)), \
+                unittest.mock.patch("cmux_gtk.app.server_exe", return_value="/bin/cmux-tui"), \
+                unittest.mock.patch("cmux_gtk.window.subprocess.run", side_effect=lambda argv, **k: order.append(argv)), \
+                unittest.mock.patch("cmux_gtk.window.procs.listing", return_value={9: ("term_a", "node", 1)}) as listing, \
+                unittest.mock.patch("cmux_gtk.window.procs.end", side_effect=lambda found: order.append("sweep")):
+            Window.end_everything(win, ["term_a", "term_b"])
+            replies[0]({"ok": True})
+            self.assertNotIn("quit", order)  # waits for the last close
+            replies[1]({"ok": False})  # a refused close does not block quitting
+            listing.assert_called_with(["term_a", "term_b"])
+        self.assertEqual(order, [("terminal.close", "term_a"), ("terminal.close", "term_b"),
+                                 ["/bin/cmux-tui", "server", "stop", "--socket", "/run/x/main.sock"], "sweep", "quit"])
 
     def test_sweeping_nothing_starts_no_thread(self):
         from types import SimpleNamespace

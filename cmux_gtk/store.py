@@ -17,6 +17,7 @@ SETTINGS_DEFAULTS = {
     "scrollback": 10000,
     "desktop_notifications": True,
     "notification_sound": True,
+    "agent_hint": True,  # a SessionStart hook tells Claude Code, started in a cmux terminal, about the Tasks board
     "shared_dock": False,
     # Closing a workspace ends its terminals, as on macOS, so nothing keeps running unseen and using memory. On: they stay
     # (Terminals Without a Tab) and Reopen Closed Workspace puts them back with their process and screen.

@@ -15,7 +15,7 @@ from . import theme  # noqa: E402
 from .actions import ACTIONS, accels  # noqa: E402
 from . import __version__  # noqa: E402
 from .conn import reachable, socket_path  # noqa: E402
-from .feed import FeedService, describe, kind_of  # noqa: E402
+from .feed import FeedService, describe, kind_of, set_hint_hook  # noqa: E402
 from .notifications import play_sound  # noqa: E402
 from .sidebar import STRIPE_CSS  # noqa: E402
 from .store import settings_file  # noqa: E402
@@ -29,17 +29,24 @@ if not Gio.Application.id_is_valid(APP_ID):
 REPO_TARGET = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".build", "cmux", "cmux-tui", "target"))
 
 
+def server_exe():
+    candidates = [os.path.expanduser("~/.local/bin/cmux-tui")] + [os.path.join(REPO_TARGET, kind, "cmux-tui") for kind in ("release", "debug")]
+    return os.environ.get("CMUX_TUI_BIN") or shutil.which("cmux-tui") or next((p for p in candidates if os.access(p, os.X_OK)), None)
+
+
 def start_server(session, path, ready):
     """Start `cmux-tui server start` when the session socket is missing, then call ready()."""
     if reachable(path):
         return ready()
-    candidates = [os.path.expanduser("~/.local/bin/cmux-tui")] + [os.path.join(REPO_TARGET, kind, "cmux-tui") for kind in ("release", "debug")]
-    exe = os.environ.get("CMUX_TUI_BIN") or shutil.which("cmux-tui") or next((p for p in candidates if os.access(p, os.X_OK)), None)
+    exe = server_exe()
     if exe is None:
         return ready()  # the window reports the missing socket
     try:
         launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.STDOUT_SILENCE)
         launcher.set_cwd(os.path.expanduser("~"))  # a terminal the server starts without a cwd opens here, not where cmux-gtk was run from
+        # The server's terminals are Ghostty's, not VTE's. A VTE_VERSION inherited from a launch in GNOME Terminal makes
+        # /etc/profile.d/vte-2.91.sh write its own PS0 before Ghostty's, and together they print "__ghostty_preexec_hook; }".
+        launcher.unsetenv("VTE_VERSION")
         launcher.spawnv([exe, "server", "start", "--session", session])
     except GLib.Error as e:
         print(f"cmux: cannot start {exe}: {e.message}", file=sys.stderr)
@@ -148,6 +155,11 @@ class App(Adw.Application):
         # The Feed socket belongs to the single app instance; a --socket dev instance must not take it over.
         if self.unique or os.environ.get("CMUX_GTK_FEED_SOCKET"):
             self.feed = FeedService(self)
+        if self.unique:  # the installed app keeps Claude Code's hint hook as Settings says; a dev instance leaves it alone
+            try:
+                set_hint_hook(self.settings["agent_hint"])
+            except (OSError, ValueError) as e:  # an unreadable ~/.claude/settings.json is never overwritten
+                print(f"cmux: agent hint: {e}", file=sys.stderr)
         css = Gtk.CssProvider()
         css.load_from_path(os.path.join(os.path.dirname(__file__), "style.css"))
         stripes = Gtk.CssProvider()

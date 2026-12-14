@@ -110,7 +110,7 @@ single-instance identity.
   - Files: the repository's file tree; a file opens in `$VISUAL`/`$EDITOR`, right-click inserts or copies its path.
   - Find: text search of the focused terminal's repository (ripgrep, else git grep or grep); a result opens at its
     line in `$VISUAL`/`$EDITOR`.
-  - Tasks (the ☑ button beside the bell, or Show Tasks in the palette; the button toggles it), its own panel without the other tabs: the current workspace's board with To do, In progress and Done side by side. `+` adds a task
+  - Tasks (the ☑ button beside the bell, or Toggle Tasks in the palette), its own panel without the other tabs: the current workspace's board with To do, In progress and Done side by side. `+` adds a task
     to a column; drag a card to another column or place, or use its ⋮ menu (Edit, Description… (plain text, shown under the title), Move to…, Priority: Urgent/High/Medium/Low in the workspace red/orange/yellow/blue, Tag: Feature/Bug/Idea/Doubt in teal/pink/purple/gray, and Waiting (on someone's answer) as an amber outline with a dashed card, Move Up/Down, Delete),
     which also works from the keyboard. Tasks are kept in this window's session state under the workspace's durable
     key, separate from its status and checklist, and stay local: nothing is synced.
@@ -119,9 +119,14 @@ single-instance identity.
     workspace; elsewhere pass `-w <name|ws_id|key>` (and `--session`). `list [--json] [--column C]`,
     `add TITLE [--column C] [--priority P] [--tags a,b] [--description T]` (prints the id), `update ID [--title]
     [--column] [--priority none|urgent|high|medium|low] [--tags a,b|""] [--description]`, `move ID COLUMN`, `delete ID`;
-    an id may be a unique prefix. Columns: todo, doing, done. Tags: feature, bug, idea, doubt, waiting.
+    an id may be a unique prefix, or the card's number (`7` or `#7`). Columns: todo, doing, done. Tags: feature, bug,
+    idea, doubt, waiting. Claude Code started in a cmux terminal is told about the board and this command at the start
+    of each session, through a SessionStart hook the app keeps in `~/.claude/settings.json` (Settings → Tell Claude
+    Code about cmux; on by default, and silent in any other terminal).
 - Closing a tab ends its terminal, as on macOS. Reopen Last Closed brings back the tab, browser or workspace in the
   same place; Terminals Without a Tab lists terminals the server still runs unseen and puts them back into a tab.
+- Quit leaves the terminals and the `cmux-tui` server running for the next launch. Main menu → Quit and End
+  Everything… ends every terminal of the session (agents included), stops the server and what they left running, then quits.
 - `cmux.json` (project `cmux.json` or `.cmux/cmux.json`, and `~/.config/cmux/cmux.json`): `command` entries,
   `workspace` layouts (splits, terminals with commands, browsers, env, setup, color, `restart`), `actions` (command,
   agent, builtin, workspaceCommand) in the palette, and `workspaceGroups`: `newWorkspacePlacement` and per-directory
