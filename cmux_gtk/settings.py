@@ -147,8 +147,16 @@ class SettingsDialog(Adw.PreferencesDialog):
                 self.save_shortcut(name, [])
                 dialog.close()
             elif Gtk.accelerator_valid(keyval, mods) and not (Gdk.keyval_name(keyval) or "").endswith(("_L", "_R")):
-                self.save_shortcut(name, [Gtk.accelerator_name(keyval, mods)])
-                dialog.close()
+                accel = Gtk.accelerator_name(keyval, mods)
+                taken = next((l for n, l, _d in ACTIONS if n != name and accel in accels(self.settings, n)), None)
+                if not mods & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK | Gdk.ModifierType.SUPER_MASK) \
+                        and not Gdk.KEY_F1 <= keyval <= Gdk.KEY_F12:
+                    dialog.set_body("Add Ctrl, Alt or Super: a bare key would steal typing from the terminal.")
+                elif taken:
+                    dialog.set_body(f"{accel_label([accel])} is already used by {taken}.")
+                else:
+                    self.save_shortcut(name, [accel])
+                    dialog.close()
             return True
 
         keys.connect("key-pressed", pressed)

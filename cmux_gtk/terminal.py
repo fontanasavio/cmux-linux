@@ -12,6 +12,8 @@ from .conn import DEAD, Conn  # noqa: E402
 
 PCRE2_CASELESS, PCRE2_MULTILINE = 0x8, 0x400
 URL_PATTERN = r"(?:https?|file)://[^\s<>\"'`]*[^\s<>\"'`.,;:!?)\]]"
+BRACKETED_PASTE = ("\x1b[200~", "\x1b[201~")
+MODS = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK | Gdk.ModifierType.ALT_MASK | Gdk.ModifierType.SUPER_MASK
 
 
 class Term(Vte.Terminal):
@@ -26,6 +28,9 @@ class Term(Vte.Terminal):
         events = Gtk.EventControllerLegacy(propagation_phase=Gtk.PropagationPhase.CAPTURE)
         events.connect("event", self.on_input_event)
         self.add_controller(events)
+        keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self.on_key)
+        self.add_controller(keys)
         focus = Gtk.EventControllerFocus()
         focus.connect("enter", lambda *_: win.on_surface_focus(self))
         self.add_controller(focus)
@@ -87,12 +92,21 @@ class Term(Vte.Terminal):
         self.user_input = False
         return GLib.SOURCE_REMOVE
 
+    def on_key(self, _controller, keyval, _code, state):
+        # Ctrl+C with text selected copies it and drops the selection, so the next Ctrl+C interrupts as usual.
+        if keyval in (Gdk.KEY_c, Gdk.KEY_C) and state & MODS == Gdk.ModifierType.CONTROL_MASK and self.get_has_selection():
+            self.copy()
+            self.unselect_all()
+            return True
+        return False
+
     def on_commit(self, _term, text, _size):
         # VTE answers terminal queries (cursor position, device attributes, colors) by itself, but the server's terminal
         # already answered them, so a second reply would reach the program. Replies start with ESC and arrive while VTE
         # parses output; escape sequences pass only while a key, mouse or paste event is being handled. Plain text (IME) always passes.
-        # shortcut: middle-click paste goes through VTE outside that window, so its bracketed-paste markers are dropped.
-        if text.startswith("\x1b") and not self.user_input:
+        # Bracketed-paste markers always pass: VTE's own pastes (middle-click, Shift+Insert) commit them after the event, and
+        # without them a TUI such as Claude Code reads each pasted newline as Enter and sends the message in pieces.
+        if text.startswith("\x1b") and not self.user_input and not text.startswith(BRACKETED_PASTE):
             return
         self.conn.call("send", surface=self.surface, text=text)  # input is size activity, so it goes on this view's connection
 

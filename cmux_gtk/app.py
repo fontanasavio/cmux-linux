@@ -103,7 +103,7 @@ class App(Adw.Application):
         action.connect("activate", lambda _a, param: self.open_notification(*param.unpack()))
         self.add_action(action)
         reply = Gio.SimpleAction.new("feed-reply", GLib.VariantType.new("(ss)"))
-        reply.connect("activate", lambda _a, param: self.feed and self.feed.reply(*param.unpack()))
+        reply.connect("activate", lambda _a, param: self.feed and self.feed.answer(*param.unpack()))
         self.add_action(reply)
         show_feed = Gio.SimpleAction.new("show-feed", None)
         show_feed.connect("activate", lambda *_: self.windows() and (self.windows()[0].present(), self.windows()[0].show_right("feed")))
@@ -202,6 +202,8 @@ class App(Adw.Application):
 
     def quit(self):
         self.remember()
+        if self.feed:
+            self.feed.stop()
         super().quit()
 
     def on_feed_request(self, item):

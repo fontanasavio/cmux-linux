@@ -49,9 +49,13 @@ def pick_workspace(workspaces, selector, terminal):
 
 
 def find_task(info, prefix):
-    found = [t for t in kanban.tasks(info) if t["id"].startswith(prefix)]
+    """A task by id prefix or by the number the board shows (`7` or `#7`); a selector matching two cards is refused."""
+    number = prefix.removeprefix("#")
+    found = [] if prefix.startswith("#") else [t for t in kanban.tasks(info) if t["id"].startswith(prefix)]
+    if not found and number.isascii() and number.isdigit():  # an id prefix wins; `#7` is always the number
+        found = [t for t in kanban.tasks(info) if t["number"] == int(number)]
     if len(found) != 1:
-        sys.exit(f"cmux tasks: {'no task' if not found else 'several tasks'} with id {prefix!r}")
+        sys.exit(f"cmux tasks: {'no task' if not found else 'several tasks'} with id or number {prefix!r}")
     return found[0]
 
 
@@ -195,7 +199,7 @@ def parser():
     fields(s)
     s.set_defaults(verb_run=do_add)
     s = sub.add_parser("update", parents=[common], help="change a task's title, description, priority, tags or column")
-    s.add_argument("id", help="task id or a unique prefix")
+    s.add_argument("id", help="task id, a unique prefix, or the card number (7 or #7)")
     s.add_argument("--title")
     s.add_argument("--column", choices=cols)
     fields(s)

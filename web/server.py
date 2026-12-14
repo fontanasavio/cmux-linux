@@ -177,6 +177,7 @@ def post(path, body, ws):
 class Handler(BaseHTTPRequestHandler):
     server_version = "cmux-tasks"
     sys_version = ""
+    timeout = 15  # um cliente que para no meio do pedido não prende a thread
 
     def log_message(self, fmt, *args):
         sys.stderr.write("%s %s\n" % (self.client_ip(), fmt % args))
@@ -222,6 +223,8 @@ class Handler(BaseHTTPRequestHandler):
                 if self.headers.get("X-Requested-With") != "cmux-tasks":  # um formulário de outro site não consegue enviar este cabeçalho
                     raise Denied(403, "Pedido recusado.")
                 size = int(self.headers.get("Content-Length") or 0)
+                if size < 0:
+                    raise Denied(400, "Pedido inválido.")  # read(-1) esperaria o cliente fechar
                 if size > MAX_BODY:
                     raise Denied(413, "Pedido grande demais.")
                 body = json.loads(self.rfile.read(size) or b"{}")
@@ -253,7 +256,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send(503, {"error": "Banco indisponível."})
         except subprocess.TimeoutExpired:
             self.send(504, {"error": "A CLI não respondeu."})
-        except ValueError:
+        except (ValueError, TypeError):  # TypeError: JSON com lista onde se espera texto, como {"tags": [[1]]}
             self.send(400, {"error": "Pedido inválido."})
 
     def do_GET(self):

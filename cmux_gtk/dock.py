@@ -178,6 +178,7 @@ class DockPanel(Gtk.Stack):
                 win.toast("No dock.json: add .cmux/dock.json to the project or ~/.config/cmux/dock.json")
             return
         path, base, project = found
+        seen = fingerprint(path)  # what is shown below is what gets trusted
         try:
             controls = read_controls(path, base)
         except ValueError as e:
@@ -185,11 +186,11 @@ class DockPanel(Gtk.Stack):
         if not controls:
             return force and win.toast(f"{path} has no usable controls")
         trusted = win.settings.setdefault("trusted_docks", {})
-        if project and trusted.get(path) != fingerprint(path):
-            return self.ask_trust(path, controls)
+        if project and trusted.get(path) != seen:
+            return self.ask_trust(path, controls, seen)
         self.build(controls)
 
-    def ask_trust(self, path, controls):
+    def ask_trust(self, path, controls, seen):
         typed = [f"{c['title'] or c['id'] or c['kind']}: {c['command'] or c['url']}" for c in controls]
         dialog = Adw.AlertDialog(heading="Run this project's Dock?", body=f"{path} starts:\n" + "\n".join(typed))
         dialog.add_response("cancel", "Not Now")
@@ -198,7 +199,7 @@ class DockPanel(Gtk.Stack):
 
         def answered(_d, response):
             if response == "trust":
-                self.win.settings["trusted_docks"][path] = fingerprint(path)  # changing the file asks again
+                self.win.settings["trusted_docks"][path] = seen  # changing the file asks again
                 self.win.settings.save()
                 self.build(controls)
         dialog.connect("response", answered)
