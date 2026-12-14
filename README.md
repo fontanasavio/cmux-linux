@@ -150,10 +150,13 @@ Mac ⌘ is Ctrl+Shift (plain Ctrl keys belong to the terminal), ⌘⇧ is Ctrl+S
 | Browser in split / address bar | Ctrl+Shift+Alt+L / Ctrl+Shift+L | ⌘⇧L / ⌘L |
 | Notifications / latest unread | Ctrl+Shift+I / Ctrl+Shift+Alt+U | ⌘I / ⌘⇧U |
 | Find / find in directory | Ctrl+Shift+F / Ctrl+Shift+Alt+F | ⌘F / ⌘⇧F |
+| Copy / paste | Ctrl+Shift+C (or Ctrl+C while text is selected) / Ctrl+Shift+V | ⌘C / ⌘V |
 | Clear scrollback | Ctrl+Shift+K | ⌘K |
 | Reopen last closed | Ctrl+Shift+Alt+T | ⌘⇧T |
 | Toggle right sidebar | Ctrl+Alt+B | ⌥⌘B |
 | Toggle sidebar / palette / settings | Ctrl+Shift+B / Ctrl+Shift+P / Ctrl+, | ⌘B / ⌘⇧P / ⌘, |
+
+In a program that uses the mouse (Claude Code, vim, htop), hold Shift while dragging to select text.
 
 ## Not ported
 

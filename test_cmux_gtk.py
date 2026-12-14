@@ -197,9 +197,12 @@ class HelperTest(unittest.TestCase):
         fake = SimpleNamespace(user_input=False, surface=4, conn=SimpleNamespace(call=lambda cmd, **p: sent.append(p["text"])))
         Term.on_commit(fake, None, "\x1b[3;1R", 0)  # VTE answering a cursor-position query on its own
         Term.on_commit(fake, None, "é", 0)  # an input-method commit outside a key event still goes through
+        # A middle-click or Shift+Insert paste commits after the event: its bracketed-paste markers must still reach the program
+        Term.on_commit(fake, None, "\x1b[200~", 0)
+        Term.on_commit(fake, None, "\x1b[201~", 0)
         fake.user_input = True
         Term.on_commit(fake, None, "\x1b[A", 0)  # the Up key
-        self.assertEqual(sent, ["é", "\x1b[A"])
+        self.assertEqual(sent, ["é", "\x1b[200~", "\x1b[201~", "\x1b[A"])
 
     def test_replay_lands_on_the_server_grid(self):
         """A new tab's replay reached a VTE not yet on screen (80x24): its 38 line feeds scrolled 14 lines into history
@@ -248,6 +251,11 @@ class HelperTest(unittest.TestCase):
         self.assertEqual(normalize_url("example.com", engine), "https://example.com")
         self.assertEqual(normalize_url("localhost:3000", engine), "http://localhost:3000")
         self.assertEqual(normalize_url("127.0.0.1:8080/x", engine), "http://127.0.0.1:8080/x")
+        # LAN machines speak http: an IP address or a dotless name with a port
+        self.assertEqual(normalize_url("192.168.1.5:3000", engine), "http://192.168.1.5:3000")
+        self.assertEqual(normalize_url("myhost:3000", engine), "http://myhost:3000")
+        self.assertEqual(normalize_url("example.com:8080", engine), "https://example.com:8080")
+        self.assertEqual(normalize_url("[abc.com", engine), "https://[abc.com")  # an unbalanced bracket must not raise
         self.assertEqual(normalize_url("https://a.b/c", engine), "https://a.b/c")
         self.assertEqual(normalize_url("about:blank", engine), "about:blank")
         self.assertEqual(normalize_url("split panes", engine), "https://search.example/?q=split%20panes")
@@ -437,6 +445,30 @@ class HelperTest(unittest.TestCase):
             f.write("{broken")
         with self.assertRaises(ValueError):  # never overwrite a file it cannot read
             feed.set_hook(True)
+        # A matcher ("Bash" only) or a non-command hook cannot run inside the Feed's "*" hook: they stay beside it untouched
+        bash_only = {"matcher": "Bash", "hooks": [{"type": "command", "command": "a"}]}
+        prompt = {"matcher": "*", "hooks": [{"type": "prompt", "prompt": "x"}]}
+        with open(path, "w") as f:
+            json.dump({"hooks": {"PermissionRequest": [bash_only, theirs, prompt]}}, f)
+        feed.set_hook(True)
+        entries = json.load(open(path))["hooks"]["PermissionRequest"]
+        self.assertIn(bash_only, entries)
+        self.assertIn(prompt, entries)
+        self.assertIn("--first 'node ~/.claude/hooks/juri.js'", json.dumps(entries))
+        self.assertNotIn("--first a", json.dumps(entries))
+        feed.set_hook(False)
+        self.assertCountEqual(json.load(open(path))["hooks"]["PermissionRequest"], [bash_only, theirs, prompt])
+
+    def test_a_desktop_notification_answers_a_plan_like_its_card(self):
+        from cmux_gtk import feed
+        calls = []
+        service = feed.FeedService.__new__(feed.FeedService)
+        service.requests = {"r": {"request": {"payload": {"tool_name": "ExitPlanMode", "tool_input": {"plan": "p"}}}}}
+        service.reply = lambda rid, decision, message=None, **extra: calls.append((decision, message, extra))
+        service.answer("r", "allow")
+        service.answer("r", "deny")
+        self.assertEqual(calls, [("allow", None, {"updatedInput": {"plan": "p"}}),
+                                 ("deny", "User rejected the plan via cmux Feed.", {})])
 
     def test_feed_answers_questions_plans_and_other_agents(self):
         import json
@@ -898,6 +930,24 @@ class TasksCliTest(unittest.TestCase):
         self.assertEqual([t["title"] for t in state["workspaces"]["k-other"]["kanban"]], ["elsewhere"])
         self.call("delete", ident)
         self.assertEqual(self.call("list"), "(no tasks)")
+
+    def test_a_card_is_found_by_the_number_the_board_shows_and_titles_stay_on_one_line(self):
+        first = self.call("add", "first\nline")
+        second = self.call("add", "second")
+        self.call("move", "#2", "doing")
+        self.call("update", "#1", "--title", "  renamed \n  card ")
+        cards = {c["id"]: c for c in json.loads(self.call("list", "--json"))}
+        self.assertEqual((cards[first]["title"], cards[first]["column"]), ("renamed card", "todo"))
+        self.assertEqual(cards[second]["column"], "doing")
+        with self.assertRaises(SystemExit) as raised:  # "#9" can only be a number, and there is no card #9
+            self.call("move", "#9", "done")
+        self.assertIn("no task", str(raised.exception))
+        # a plain selector is an id prefix first: a card whose id starts with "2" wins over card #2
+        state = self.store.state_file("main")
+        state["workspaces"]["k-cmux"]["kanban"][0]["id"] = "2abc"
+        state.save()
+        self.call("move", "2", "done")
+        self.assertEqual({c["id"]: c["column"] for c in json.loads(self.call("list", "--json"))}, {"2abc": "done", second: "doing"})
 
     def test_an_agent_answers_a_waiting_card(self):
         ident = self.call("add", "wait for QA", "--tags", "waiting,bug", "--column", "doing")
@@ -2177,6 +2227,48 @@ class EndProcessesTest(unittest.TestCase):
         with unittest.mock.patch("cmux_gtk.window.threading.Thread") as thread:
             Window.sweep(SimpleNamespace(), [None, ""])
         thread.assert_not_called()
+
+
+class SharedDockTest(unittest.TestCase):
+    def test_a_render_keeps_the_shared_docks_surfaces_and_state(self):
+        from types import SimpleNamespace
+
+        from cmux_gtk.window import Window
+        closed = []
+        widget = SimpleNamespace(close=lambda: closed.append(1), get_parent=lambda: None)
+        dock_tab = {"surface": 50, "kind": "browser", "terminal_id": "t50", "tab_resource_id": "tab_50"}
+        dock_ws = {"id": 2, "key": "dock", "screens": [{"panes": [{"id": 9, "active_tab": 0, "tabs": [dock_tab]}]}]}
+        main_ws = {"id": 1, "key": "k", "active": True, "screens": []}
+        win = SimpleNamespace(tree={"workspaces": [main_ws], "hidden": [dock_ws]}, surfaces={50: widget},
+                              state={"pinned_tabs": ["t50"], "browser_urls": {"tab_50": "https://x"}, "chromeless": ["tab_50"]},
+                              save_state=lambda: None, render_dock=lambda ws: None, main=SimpleNamespace(reset=lambda: None),
+                              empty_state=lambda ws: None)
+        Window.render_content(win)
+        self.assertEqual((closed, list(win.surfaces)), ([], [50]))
+        self.assertEqual((win.state["pinned_tabs"], win.state["browser_urls"], win.state["chromeless"]),
+                         (["t50"], {"tab_50": "https://x"}, ["tab_50"]))
+
+    def test_hiding_the_right_sidebar_hands_focus_back_to_the_main_area(self):
+        from types import SimpleNamespace
+
+        from cmux_gtk.window import Window
+        focused = []
+        main = SimpleNamespace(surface=1, focus_surface=lambda: focused.append(1))
+        win = SimpleNamespace(right=SimpleNamespace(set_visible=lambda v: None), search=SimpleNamespace(stop=lambda: None),
+                              focus_target=main, focused=77, dock_focused=9)  # 77: a Dock tab that held focus
+        win.focus_main = Window.focus_main.__get__(win)
+        Window.show_right(win, None)
+        self.assertEqual((win.focused, win.dock_focused, focused), (1, None, [1]))
+
+    def test_a_reconnect_clears_a_reorder_whose_reply_was_dropped(self):
+        from types import SimpleNamespace
+
+        from cmux_gtk.window import Window
+        w = SimpleNamespace(close=lambda: None)
+        win = SimpleNamespace(surfaces={1: w}, main=SimpleNamespace(reset=lambda: None), dock=SimpleNamespace(reset=lambda: None),
+                              focus_target=1, dock_focused=2, reordering=True, titles={}, agents={}, closed=True)
+        Window.on_lost(win)
+        self.assertFalse(win.reordering)
 
 
 if __name__ == "__main__":
