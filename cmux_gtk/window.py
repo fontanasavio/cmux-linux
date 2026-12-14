@@ -133,7 +133,8 @@ class Window(Adw.ApplicationWindow):
         menu = Gio.Menu()
         for label, action in (("New Window", "win.new-window"), ("Command Palette", "win.command-palette"),
                               ("Reopen Last Closed", "win.reopen-closed"), ("Terminals Without a Tab…", "win.unplaced-terminals"),
-                              ("Settings", "win.settings"), ("Reload Configuration", "win.reload-config"), ("About cmux", "win.about")):
+                              ("Settings", "win.settings"), ("Reload Configuration", "win.reload-config"), ("About cmux", "win.about"),
+                              ("Quit and End Everything…", "win.quit-all")):
             menu.append(label, action)
         header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, primary=True, tooltip_text="Main Menu"))
         header.pack_end(icon_button("system-search-symbolic", "Command Palette", "win.command-palette"))
@@ -2199,6 +2200,47 @@ class Window(Adw.ApplicationWindow):
 
     def act_quit(self):
         self.app.quit()
+
+    def act_quit_all(self):
+        """Quit leaves every terminal and the cmux-tui server running for the next launch. This ends them: each terminal
+        of the session (with a tab or without), the server, and what they left running, then quits."""
+        def listed(reply):
+            ids = [t["id"] for t in reply.get("result") or []] if reply.get("ok") else []
+            count, megabytes = procs.summary(procs.listing(ids))
+            dialog = Adw.AlertDialog(
+                heading="Quit and end everything?",
+                body=f"{len(ids)} terminal{'s' if len(ids) != 1 else ''} ({count} process{'es' if count != 1 else ''}, about "
+                     f"{megabytes} MB), agents included, and the cmux-tui server will stop. Unsaved work in them is lost. "
+                     "Workspaces, their settings and Tasks boards stay.")
+            dialog.add_response("cancel", "Cancel")
+            dialog.add_response("end", "End Everything and Quit")
+            dialog.set_response_appearance("end", Adw.ResponseAppearance.DESTRUCTIVE)
+            dialog.set_default_response("cancel")
+            dialog.connect("response", lambda _d, r: r == "end" and self.end_everything(ids))
+            dialog.present(self)
+        self.ctl.request("terminal.list", listed)
+
+    def end_everything(self, ids):
+        from .app import server_exe  # app imports this module
+        left = [len(ids)]
+
+        def closed(_reply=None):
+            left[0] -= 1
+            if left[0] <= 0:
+                threading.Thread(target=stop, daemon=True).start()
+
+        def stop():
+            exe = server_exe()
+            try:  # stopping the server alone leaves its terminals running; they are closed first
+                exe and subprocess.run([exe, "server", "stop", "--socket", self.path], capture_output=True, timeout=30)
+            except (OSError, subprocess.TimeoutExpired):
+                pass  # quitting still ends what it can
+            procs.end(procs.listing(ids))  # a program that started its own session outlives its terminal's close
+            GLib.idle_add(self.app.quit)
+        for tid in ids:
+            self.ctl.request("terminal.close", closed, idempotency_key=f"cmux-gtk-close-{tid}", terminal=tid)
+        if not ids:
+            closed()
 
     def act_about(self):
         Adw.AboutDialog(application_name="cmux", application_icon="com.cmuxterm.gtk", developer_name="Manaflow", version=__version__,

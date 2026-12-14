@@ -5,7 +5,7 @@ from gi.repository import Adw, Gdk, Gtk
 
 from . import theme
 from .actions import ACTIONS, accels
-from .feed import AGENTS, agent_hook_installed, hook_installed, set_agent_hook, set_hook
+from .feed import AGENTS, agent_hook_installed, hook_installed, set_agent_hook, set_hint_hook, set_hook
 
 ENGINES = [("Google", "https://www.google.com/search?q=%s"), ("DuckDuckGo", "https://duckduckgo.com/?q=%s"),
            ("Bing", "https://www.bing.com/search?q=%s"), ("Kagi", "https://kagi.com/search?q=%s")]
@@ -81,6 +81,19 @@ class SettingsDialog(Adw.PreferencesDialog):
                 self.add_toast(Adw.Toast(title=str(e)))
         feed_row.connect("notify::active", toggled)
         notes.add(feed_row)
+        hint_row = Adw.SwitchRow(title="Tell Claude Code about cmux",
+                                 subtitle="A SessionStart hook in ~/.claude/settings.json tells Claude Code started in a cmux "
+                                          "terminal about the Tasks board and `cmux-gtk tasks`. Elsewhere it says nothing.",
+                                 active=self.settings["agent_hint"])
+
+        def hint_toggled(row, _pspec):
+            try:
+                set_hint_hook(row.get_active())
+            except (OSError, ValueError) as e:
+                return self.add_toast(Adw.Toast(title=str(e)))
+            self.set("agent_hint", row.get_active())
+        hint_row.connect("notify::active", hint_toggled)
+        notes.add(hint_row)
         for name, (label, binary, rel, _event, _timeout) in AGENTS.items():
             if not shutil.which(binary) and not agent_hook_installed(name):
                 continue  # offered only for agents on this machine

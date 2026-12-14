@@ -83,6 +83,7 @@ ACTIONS = [
     ("settings", "Settings", ["<Ctrl>comma"]),
     ("reload-config", "Reload Configuration", ["<Ctrl><Shift>comma"]),
     ("quit", "Quit", ["<Ctrl><Shift>q"]),
+    ("quit-all", "Quit and End Everything", []),
 ]
 # Workspace 1–8 and last (Mac ⌘1–9), tab 1–8 and last (Mac ⌃1–9).
 ACTIONS += [(f"workspace-{n}", f"Workspace {n}" if n < 9 else "Last Workspace", [f"<Alt>{n}"]) for n in range(1, 10)]
