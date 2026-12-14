@@ -4,6 +4,7 @@ Agents that wait for input, finished turns nobody has seen, and agents at work c
 Permission requests come from feed_hook.py: Claude Code's PermissionRequest hook connects to this app's socket and
 waits until Allow or Deny is chosen here, in the desktop notification, or the request expires.
 """
+import contextlib
 import json
 import os
 import shlex
@@ -99,6 +100,16 @@ class FeedService:
         rid = uuid.uuid4().hex
         self.requests[rid] = {"id": rid, "request": request, "connection": connection, "time": time.monotonic()}
         self.app.on_feed_request(self.requests[rid])
+        # The hook sends nothing more; EOF means it died (answered in the terminal, Esc), so the card must go.
+        connection.get_input_stream().read_bytes_async(1, GLib.PRIORITY_DEFAULT, None, self.on_hangup, rid)
+
+    def on_hangup(self, stream, result, rid):
+        try:
+            if stream.read_bytes_finish(result).get_size():
+                return
+        except GLib.Error:
+            pass  # closed by reply(), or the peer vanished
+        self.reply(rid, "none")  # no-op when it was already answered
 
     def reply(self, rid, decision, message=None, **extra):
         """`extra` carries updatedInput / updatedPermissions for the agent (see feed_hook.decision_output)."""
@@ -113,6 +124,23 @@ class FeedService:
             pass  # the agent stopped waiting; it falls back to its own prompt
         self.app.withdraw_notification(f"cmux-feed-{rid}")
         self.app.on_feed_changed()
+
+    def answer(self, rid, decision):
+        """A desktop-notification button: the same reply the card's button sends (a plan carries its input / reason)."""
+        item = self.requests.get(rid)
+        if item and kind_of(item["request"]["payload"]) == "plan":
+            if decision == "allow":
+                return self.reply(rid, decision, updatedInput=tool_input(item["request"]["payload"]))
+            return self.reply(rid, decision, message="User rejected the plan via cmux Feed.")
+        self.reply(rid, decision)
+
+    def stop(self):
+        if self.service:
+            self.service.stop()
+            self.service.close()
+            self.service = None
+            with contextlib.suppress(OSError):
+                os.unlink(feed_socket())
 
     def expire(self):
         for rid, item in list(self.requests.items()):
@@ -202,16 +230,19 @@ def set_hook(enabled):
     entries = [e for e in hooks.get("PermissionRequest") or [] if isinstance(e, dict)]
     ours = [e for e in entries if any(MARKER in str(h.get("command", "")) for h in e.get("hooks") or [])]
     others = [e for e in entries if e not in ours]
+    # Only matcher-less/"*" entries made of command hooks can run inside ours; the rest stay untouched beside it.
+    chain = [e for e in others if e.get("matcher") in (None, "", "*") and all(h.get("type") == "command" for h in e.get("hooks") or [])]
+    kept = [e for e in others if e not in chain]
     if enabled:
         if not ours:
-            write_json(CHAINED, others)
-            first = [h["command"] for e in others for h in e.get("hooks") or [] if h.get("type") == "command" and h.get("command")]
+            write_json(CHAINED, chain)
+            first = [h["command"] for e in chain for h in e.get("hooks") or [] if h.get("command")]
             seconds = 300 * len(first) + 130  # the chained hooks' time, then the Feed's
             hook = {"type": "command", "command": hook_command(first), "timeout": seconds}
-            status = next((h["statusMessage"] for e in others for h in e.get("hooks") or [] if h.get("statusMessage")), None)
+            status = next((h["statusMessage"] for e in chain for h in e.get("hooks") or [] if h.get("statusMessage")), None)
             if status:  # keep showing what the first reviewer shows while it runs
                 hook["statusMessage"] = status
-            entries = [{"matcher": "*", "hooks": [hook]}]
+            entries = kept + [{"matcher": "*", "hooks": [hook]}]
     else:
         try:
             with open(CHAINED, encoding="utf-8") as f:

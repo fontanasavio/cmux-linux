@@ -306,6 +306,7 @@ class Window(Adw.ApplicationWindow):
         self.main.reset()
         self.dock.reset()
         self.focus_target = self.dock_focused = None
+        self.reordering = False  # its move-workspace callback was dropped with the connection
         # A list-workspaces in flight never answers now; without this reset a reconnect would never fetch the tree.
         self.refresh_pending = self.refresh_dirty = False
         self.titles.clear()
@@ -486,16 +487,17 @@ class Window(Adw.ApplicationWindow):
 
     def render_content(self):
         workspaces = self.tree["workspaces"]
-        live = {t["surface"] for ws in workspaces for _p, t in tabs_of(ws)}
+        owned = workspaces + self.tree.get("hidden", [])  # the shared Dock's workspace is out of the sidebar, not gone
+        live = {t["surface"] for ws in owned for _p, t in tabs_of(ws)}
         for surface in [s for s in self.surfaces if s not in live]:
             widget = self.surfaces.pop(surface)
             detach(widget)
             widget.close()
-        terminals = {t.get("terminal_id") for w in workspaces for _p, t in tabs_of(w)}
+        terminals = {t.get("terminal_id") for w in owned for _p, t in tabs_of(w)}
         if any(t not in terminals for t in self.state.get("pinned_tabs", [])):  # pins of closed terminals
             self.state["pinned_tabs"] = [t for t in self.state["pinned_tabs"] if t in terminals]
             self.save_state()
-        keys = {t.get("tab_resource_id") for w in workspaces for _p, t in tabs_of(w)}
+        keys = {t.get("tab_resource_id") for w in owned for _p, t in tabs_of(w)}
         stale = [k for k in self.state["browser_urls"] if k not in keys]
         for key in stale:
             del self.state["browser_urls"][key]
@@ -618,15 +620,18 @@ class Window(Adw.ApplicationWindow):
             return self.dock_focused
         return self.active_pane
 
+    def focus_main(self):
+        target = self.focus_target
+        self.focused, self.dock_focused = target and target.surface, None
+        if target is not None:
+            target.focus_surface()
+
     def show_right(self, mode):
         """Show the right sidebar on `mode` (dock or find), or hide it with None."""
         if mode is None:
             self.right.set_visible(False)
             self.search.stop()
-            self.dock_focused = None
-            widget = self.surfaces.get(self.focused)
-            if widget is not None:
-                widget.focus_surface()
+            self.focus_main()  # focus left in the hidden Dock would aim Copy, Paste and Close tab at an invisible tab
             return
         self.right.set_visible(True)
         self.right_split.set_position(max(self.right_split.get_width() - self.settings.get("right_width", 420), 200))
@@ -636,9 +641,7 @@ class Window(Adw.ApplicationWindow):
         if mode != "kanban":
             self.right_stack.set_visible_child_name(mode)
         else:  # the board is read beside the terminal, so typing goes on there
-            widget = self.surfaces.get(self.focused)
-            if widget is not None:
-                widget.focus_surface()
+            self.focus_main()
         self.on_right_mode()
 
     def right_mode(self):
@@ -760,7 +763,8 @@ class Window(Adw.ApplicationWindow):
 
     def pane_place(self, pane_id):
         """(workspace, screen, pane) holding `pane_id`, for resource API destinations."""
-        for ws in (self.tree or {}).get("workspaces", []):
+        tree = self.tree or {}
+        for ws in tree.get("workspaces", []) + tree.get("hidden", []):  # a shared Dock's panes live in the hidden one
             for screen in ws["screens"]:
                 for pane in screen["panes"]:
                     if pane["id"] == pane_id:
@@ -980,7 +984,8 @@ class Window(Adw.ApplicationWindow):
         def listed(listing):
             loc = locate(listing.get("data"), shell)
             if loc:
-                fill(loc[1]["id"], lambda r: r.get("ok") and self.close_tab(loc[2], listing["data"]))
+                # a refused fill keeps the default error report that its own callback replaced
+                fill(loc[1]["id"], lambda r: self.close_tab(loc[2], listing["data"]) if r.get("ok") else self.ctl._report(r))
         self.ctl.call("list-workspaces", listed)
 
     # Menus and prompts ---------------------------------------------------
@@ -996,6 +1001,8 @@ class Window(Adw.ApplicationWindow):
         popover.popup()
 
     def prompt(self, anchor, text, placeholder, on_done):
+        if not anchor.get_mapped():  # a row of the hidden sidebar: a popover there never shows, then pops up when it returns
+            anchor = self.title_widget
         entry = Gtk.Entry(text=text, placeholder_text=placeholder, width_chars=28)
         popover = Gtk.Popover(child=entry)
         popover.set_parent(anchor)
@@ -1254,6 +1261,8 @@ class Window(Adw.ApplicationWindow):
         ws = self.ws_by_id(ident)
         if ws is None:
             return
+        if any(self.tab_pinned(t) for _p, t in tabs_of(ws)):  # refused anyway: say so before asking to confirm
+            return self.toast(f"“{self.workspace_title(ws)}” has pinned tabs: unpin them to close it")
         dialog = Adw.AlertDialog(heading="Close workspace?", body=history.close_note(self, ws))
         dialog.add_response("cancel", "Cancel")
         dialog.add_response("close", "Close Workspace")
@@ -1272,7 +1281,11 @@ class Window(Adw.ApplicationWindow):
         widget = shown and self.surfaces.get(shown["surface"])
         if isinstance(widget, Term) and widget.size:
             params["cols"], params["rows"] = widget.size
-        self.ctl.call("new-tab", lambda msg: self.bootstrap(msg, ws, command), **params)
+        self.ctl.call("new-tab", lambda msg: self.bootstrap(msg, self.bootstrap_ws(pane, ws), command), **params)
+
+    def bootstrap_ws(self, pane, ws):
+        """The workspace whose ssh line a new terminal in `pane` types: none for a Dock pane, which is no remote shell."""
+        return None if pane in self.dock.views else ws
 
     def bootstrap(self, msg, ws, command=None):
         """After creating a terminal in `ws`: type the workspace's bootstrap (ssh into its host, cmux.json env), then `command`."""
@@ -1298,8 +1311,9 @@ class Window(Adw.ApplicationWindow):
             if shown is not None and self.meta.cwd.get(shown["surface"]) != root:
                 # `split` has no cwd and starts in the pane's directory: replace that starter with a terminal in `root`
                 return self.ctl.call("split", lambda msg: self.fill_new_pane(msg, lambda new, done: self.ctl.call(
-                    "new-tab", lambda r: (self.bootstrap(r, ws), done(r)), pane=new, cwd=root)), pane=pane, dir=direction)
-            return self.ctl.call("split", lambda msg: self.bootstrap(msg, ws), pane=pane, dir=direction)
+                    "new-tab", lambda r: (self.bootstrap(r, self.bootstrap_ws(pane, ws)), r.get("ok") and done(r)),
+                    pane=new, cwd=root)), pane=pane, dir=direction)
+            return self.ctl.call("split", lambda msg: self.bootstrap(msg, self.bootstrap_ws(pane, ws)), pane=pane, dir=direction)
         self.ctl.call("split", lambda msg: self.fill_new_pane(msg, lambda new, done: self.move_tab(shown["surface"], new, done)),
                       pane=pane, dir=direction)
 
@@ -1934,9 +1948,10 @@ class Window(Adw.ApplicationWindow):
         self.ctl.call("select-tab", pane=self.target_pane(), delta=-1)
 
     def jump_tab(self, n):
-        tabs = (self.pane_data(self.active_pane) or {}).get("tabs") or []
+        pane = self.target_pane()
+        tabs = (self.pane_data(pane) or {}).get("tabs") or []
         if tabs and (n == 9 or n <= len(tabs)):
-            self.ctl.call("select-tab", pane=self.active_pane, index=len(tabs) - 1 if n == 9 else n - 1)
+            self.ctl.call("select-tab", pane=pane, index=len(tabs) - 1 if n == 9 else n - 1)
 
     def act_split_right(self):
         self.split(self.target_pane(), "right")
@@ -2062,6 +2077,11 @@ class Window(Adw.ApplicationWindow):
 
     def act_copy(self):
         widget = self.focused_widget()
+        if widget and widget.kind == "pty" and not widget.selection():
+            # The server may have moved focus since the user selected text in another pane: copy where the selection is.
+            widget = next((w for w in self.surfaces.values() if w.kind == "pty" and w.selection()), widget)
+            if not widget.selection():
+                return self.toast("Nothing selected. In apps that use the mouse, hold Shift while dragging to select.")
         if widget:
             widget.copy()
 

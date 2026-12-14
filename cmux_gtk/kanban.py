@@ -108,7 +108,7 @@ def column(info, col):
 
 
 def add(info, title, col="todo"):
-    title = title.strip()
+    title = " ".join(title.split())  # one line: a newline would break the card and `cmux-gtk tasks list`
     if not title or col not in COLUMN_IDS:
         return None
     existing = tasks(info)
@@ -159,7 +159,7 @@ def find(info, task_id):
 
 
 def edit(info, task_id, title):
-    task, title = find(info, task_id), title.strip()
+    task, title = find(info, task_id), " ".join(title.split())
     if task is None or not title:
         return False
     task["title"] = title

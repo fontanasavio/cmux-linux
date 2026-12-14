@@ -61,6 +61,7 @@ class NotificationCenter:
         self.set_read([i for i in self.items if i["surface"] == surface])
 
     def clear(self):
+        self.set_read(self.items)  # withdraws the desktop notifications of unread items
         self.items.clear()
         self.win.on_notifications_changed()
 

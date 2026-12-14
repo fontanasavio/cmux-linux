@@ -1,5 +1,6 @@
 """A browser tab: the server owns its place in the layout, the page itself runs in WebKitGTK here (the Mac app uses WKWebView)."""
 import html
+import ipaddress
 import os
 import re
 import threading
@@ -352,12 +353,25 @@ def on_download(_session, download):
     download.connect("failed", lambda _dl, error: toast(f"Download failed: {error.message}"))
 
 
+def plain_host(text):
+    """An IP address or a dotless name (myhost:3000) is a LAN machine: it speaks http, not https."""
+    try:
+        host = urlsplit("//" + text).hostname or ""
+    except ValueError:  # an unbalanced "[": not a host at all
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return "." not in host
+
+
 def normalize_url(text, search_engine):
     text = text.strip()
     if not text or (re.match(r"^[a-zA-Z][\w+.-]*:", text) and not re.match(r"^[\w.-]+:\d+", text)):
         return text or "about:blank"
     if " " not in text and ("." in text or LOCAL.match(text) or re.match(r"^[\w.-]+:\d+", text)):
-        return ("http://" if LOCAL.match(text) else "https://") + text
+        return ("http://" if LOCAL.match(text) or plain_host(text) else "https://") + text
     return search_engine.replace("%s", GLib.Uri.escape_string(text, None, False))
 
 
@@ -462,7 +476,9 @@ class Browser(Gtk.Box):
                 self.win.toast("Blocked a page that tried to open a non-web address")
             return None
         popup = WebKit.WebView(related_view=self.view)
-        window = Adw.Window(default_width=520, default_height=680, transient_for=self.win, content=Adw.ToolbarView(content=popup))
+        toolbar = Adw.ToolbarView(content=popup)
+        toolbar.add_top_bar(Adw.HeaderBar())
+        window = Adw.Window(default_width=520, default_height=680, transient_for=self.win, content=toolbar)
         popup.connect("close", lambda _v: window.close())
         popup.connect("notify::title", lambda v, _p: window.set_title(v.get_title() or ""))
         popup.connect("decide-policy", self.on_popup_policy)
@@ -540,7 +556,7 @@ class Browser(Gtk.Box):
         """Ctrl + wheel zooms the page, as in other browsers."""
         if not controller.get_current_event_state() & Gdk.ModifierType.CONTROL_MASK:
             return False
-        self.zoom(max(0.3, min(5.0, self.scale * (0.9 if dy > 0 else 1.1))))
+        self.zoom(max(0.5, min(3.0, self.scale * (0.9 if dy > 0 else 1.1))))
         return True
 
     def set_phone(self, on):

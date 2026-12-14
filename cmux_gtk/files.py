@@ -50,6 +50,7 @@ class FilesPanel(Gtk.Box):
 
     def children(self, gfile):
         listing = Gtk.DirectoryList.new(ATTRS, gfile)
+        listing.set_monitored(True)
         shown = Gtk.FilterListModel.new(listing, Gtk.CustomFilter.new(lambda info: info.get_name() not in IGNORED))
         return Gtk.SortListModel.new(shown, Gtk.CustomSorter.new(compare, None))
 

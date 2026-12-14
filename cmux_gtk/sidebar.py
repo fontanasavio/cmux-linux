@@ -80,11 +80,8 @@ class WorkspaceRow(Gtk.ListBoxRow):
         self.add_button = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="New Workspace in Group", visible=False,
                                      css_classes=["flat", "circular", "group-add"], valign=Gtk.Align.CENTER)
         self.add_button.connect("clicked", lambda _b: self.group and win.new_workspace_in_group(self.group, after=None))
-        self.kill = Gtk.Button(icon_name="media-playback-stop-symbolic", tooltip_text="End all processes in this workspace",
-                               css_classes=["flat", "circular", "ws-kill"], valign=Gtk.Align.CENTER, focus_on_click=False)
-        self.kill.connect("clicked", lambda _b: win.on_ws_kill(self.id))
         top = Gtk.Box(spacing=6)
-        for widget in (self.chevron, self.folder, self.badge, self.title, self.count, self.pin, self.status, self.spinner, self.state, self.add_button, self.kill):
+        for widget in (self.chevron, self.folder, self.badge, self.title, self.count, self.pin, self.status, self.spinner, self.state, self.add_button):
             top.append(widget)
 
         def line(lines=1, link=False):
@@ -134,7 +131,6 @@ class WorkspaceRow(Gtk.ListBoxRow):
         self.title.set_label(group["name"] if header else win.workspace_title(ws))
         for widget in (self.chevron, self.folder, self.add_button):
             widget.set_visible(header)
-        self.kill.set_visible(not header)
         if header:
             self.chevron.set_icon_name("pan-end-symbolic" if group.get("collapsed") else "pan-down-symbolic")
             self.chevron.set_tooltip_text("Expand Group" if group.get("collapsed") else "Collapse Group")
