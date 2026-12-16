@@ -251,9 +251,17 @@ class App(Adw.Application):
 
     def apply_settings(self):
         manager = Adw.StyleManager.get_default()
-        manager.set_color_scheme(Adw.ColorScheme.DEFAULT)  # read the desktop preference for `theme = light:A,dark:B`
-        self.theme = theme.load(self.settings["theme"], manager.get_dark())
-        manager.set_color_scheme(Adw.ColorScheme.FORCE_DARK if theme.is_dark(self.theme) else Adw.ColorScheme.FORCE_LIGHT)
+        if not getattr(self, "dark_hooked", False):  # restyle live when the desktop flips light/dark
+            self.dark_hooked = True
+            manager.connect("notify::dark", self.on_dark_changed)
+        self.applying = True  # our own scheme changes below also notify `dark`
+        try:
+            manager.set_color_scheme(Adw.ColorScheme.DEFAULT)  # read the desktop preference for `theme = light:A,dark:B`
+            self.theme = theme.load(self.settings["theme"], manager.get_dark())
+            if not theme.follows_system(self.settings["theme"]):  # following keeps DEFAULT so the chrome tracks the desktop
+                manager.set_color_scheme(Adw.ColorScheme.FORCE_DARK if theme.is_dark(self.theme) else Adw.ColorScheme.FORCE_LIGHT)
+        finally:
+            self.applying = False
         for name, _label, _defaults in ACTIONS:
             self.set_accels_for_action(f"win.{name}", accels(self.settings, name))
         padding = [int(v) if v.isdigit() else 2 for v in (str(self.theme.get(k, "2")).split(",")[0].strip() for k in ("window-padding-y", "window-padding-x"))]
@@ -263,6 +271,10 @@ class App(Adw.Application):
         self.padding_css.load_from_string(f"vte-terminal {{ padding: {padding[0]}px {padding[1]}px; }}")  # Ghostty window-padding
         for win in self.windows():
             win.apply_settings()
+
+    def on_dark_changed(self, _manager, _pspec):
+        if not self.applying and theme.follows_system(self.settings["theme"]):
+            self.apply_settings()
 
 
 def main(argv=None):
