@@ -21,11 +21,15 @@ class SettingsDialog(Adw.PreferencesDialog):
         self.app, self.settings = app, app.settings
 
         page = Adw.PreferencesPage(title="General", icon_name="preferences-system-symbolic")
-        look = Adw.PreferencesGroup(title="Appearance", description="Defaults come from your Ghostty config, like cmux on macOS.")
-        names = ["Ghostty config"] + theme.theme_names()
+        look = Adw.PreferencesGroup(title="Appearance", description="Defaults come from your Ghostty config, like cmux on macOS. "
+                                    "Follow system switches between cmux Light and cmux Dark with the desktop.")
+        names = ["Ghostty config", "Follow system (light/dark)"] + theme.theme_names()
+        values = ["", theme.FOLLOW] + names[2:]
+        current = self.settings["theme"]
         themes = Adw.ComboRow(title="Theme", model=Gtk.StringList.new(names), enable_search=True)
-        themes.set_selected(names.index(self.settings["theme"]) if self.settings["theme"] in names else 0)
-        themes.connect("notify::selected", lambda row, _p: self.set("theme", "" if row.get_selected() == 0 else names[row.get_selected()]))
+        # a custom light:/dark: pair shows as Follow system and is kept until another entry is picked
+        themes.set_selected(values.index(current) if current in values else 1 if "light:" in current or "dark:" in current else 0)
+        themes.connect("notify::selected", lambda row, _p: self.set("theme", values[row.get_selected()]))
         look.add(themes)
         font_row = Adw.ActionRow(title="Font", subtitle="Empty uses the Ghostty config")
         font = Gtk.FontDialogButton(dialog=Gtk.FontDialog(), valign=Gtk.Align.CENTER, use_font=True)

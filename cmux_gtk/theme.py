@@ -14,6 +14,18 @@ DEFAULTS = {
         "#666666 #d54e53 #b9ca4a #e7c547 #7aa6da #c397d8 #70c0b1 #eaeaea".split())),
 }
 
+# Shipped themes, so a light theme exists even with no Ghostty themes installed.
+BUILTIN = {
+    # cursor and selection are explicit so a Ghostty config tuned for the other theme can't leak in
+    "cmux Dark": {**{k: DEFAULTS[k] for k in ("background", "foreground", "palette")},
+                  "cursor-color": "#ffffff", "cursor-text": "#282c34", "selection-background": "#3e4451", "selection-foreground": "#ffffff"},
+    "cmux Light": {"background": "#fafafa", "foreground": "#2a2a2e", "palette": dict(enumerate(
+        "#2a2a2e #b3262d #2b7a33 #8f6200 #2758a8 #8a3d9e #127377 #6e6e73 "
+        "#67676d #d0343b #33843c #9a6a00 #3a6fc4 #a04db4 #13807f #8c8c91".split())),
+                   "cursor-color": "#2a2a2e", "cursor-text": "#fafafa", "selection-background": "#c5d8f5", "selection-foreground": "#2a2a2e"},
+}
+FOLLOW = "light:cmux Light,dark:cmux Dark"  # what Settings stores for "Follow system"
+
 
 def ghostty_dir():
     return os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "ghostty")
@@ -33,7 +45,7 @@ def theme_names():
             names.update(n for n in os.listdir(d) if not n.startswith("."))
         except OSError:
             pass
-    return sorted(names, key=str.lower)
+    return list(BUILTIN) + sorted(names - BUILTIN.keys(), key=str.lower)
 
 
 def read(path):
@@ -69,15 +81,24 @@ def merge(into, extra):
             into[key] = value
 
 
-def load(theme="", dark=True):
-    """Ghostty order: defaults, then the theme, then explicit config keys. A theme picked in Settings wins over the config."""
+def config():
     user = read(os.path.join(ghostty_dir(), "config"))
     merge(user, read(os.path.join(ghostty_dir(), "config.ghostty")))
+    return user
+
+
+def follows_system(theme=""):
+    return ":" in (theme or config().get("theme", ""))
+
+
+def load(theme="", dark=True):
+    """Ghostty order: defaults, then the theme, then explicit config keys. A theme picked in Settings wins over the config."""
+    user = config()
     spec = theme or user.pop("theme", "")
     if ":" in spec:  # `theme = light:A,dark:B`
         parts = dict(p.strip().split(":", 1) for p in spec.split(",") if ":" in p)
         spec = parts.get("dark" if dark else "light") or next(iter(parts.values()), "")
-    themed = next((read(os.path.join(d, spec)) for d in theme_dirs() if spec and os.path.isfile(os.path.join(d, spec))), {})
+    themed = next((read(os.path.join(d, spec)) for d in theme_dirs() if spec and os.path.isfile(os.path.join(d, spec))), BUILTIN.get(spec, {}))
     cfg = {**DEFAULTS, "palette": dict(DEFAULTS["palette"])}
     for layer in ((user, themed) if theme else (themed, user)):
         merge(cfg, layer)

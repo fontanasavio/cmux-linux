@@ -772,6 +772,35 @@ class HelperTest(unittest.TestCase):
             else:
                 os.environ["XDG_CONFIG_HOME"] = old
 
+    def test_builtin_themes_and_follow_system(self):
+        from cmux_gtk import theme
+        home = tempfile.mkdtemp(prefix="cmux-gtk-theme-")
+        self.addCleanup(shutil.rmtree, home, True)
+        os.makedirs(os.path.join(home, "ghostty"))
+        old_xdg, old_res = os.environ.get("XDG_CONFIG_HOME"), os.environ.pop("GHOSTTY_RESOURCES_DIR", None)
+        os.environ["XDG_CONFIG_HOME"] = home
+        try:
+            self.assertEqual(theme.theme_names()[:2], ["cmux Dark", "cmux Light"])  # there even with no themes installed
+            light, dark = theme.load(theme.FOLLOW, dark=False), theme.load(theme.FOLLOW, dark=True)
+            self.assertFalse(theme.is_dark(light))
+            self.assertTrue(theme.is_dark(dark))
+            self.assertEqual(light["palette"], theme.BUILTIN["cmux Light"]["palette"])
+            self.assertEqual(theme.load("cmux Light")["background"], "#fafafa")
+            self.assertTrue(theme.follows_system(theme.FOLLOW))
+            self.assertFalse(theme.follows_system("cmux Light"))
+            self.assertFalse(theme.follows_system(""))  # no Settings theme, no config theme
+            with open(os.path.join(home, "ghostty/config"), "w") as f:
+                f.write("theme = light:cmux Light,dark:cmux Dark\n")
+            self.assertTrue(theme.follows_system(""))  # the config's pair applies when Settings is empty
+            self.assertFalse(theme.follows_system("cmux Dark"))  # Settings wins
+        finally:
+            if old_res is not None:
+                os.environ["GHOSTTY_RESOURCES_DIR"] = old_res
+            if old_xdg is None:
+                os.environ.pop("XDG_CONFIG_HOME")
+            else:
+                os.environ["XDG_CONFIG_HOME"] = old_xdg
+
 
 class WorkspaceCardsTest(unittest.TestCase):
     """The CMUX board's cards: root folder, pinned tabs, sound-only notifications, the Waiting tag."""
