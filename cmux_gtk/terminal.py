@@ -140,6 +140,17 @@ class Term(Vte.Terminal):
     def copy(self):
         self.copy_clipboard_format(Vte.Format.TEXT)
 
+    def text(self, scrollback):
+        """The visible screen, or everything kept in the scrollback too, as plain text without trailing blanks. The
+        selection is borrowed to read the scrollback, so it is cleared afterwards."""
+        if scrollback:
+            self.select_all()
+            text = self.get_text_selected(Vte.Format.TEXT) or ""
+            self.unselect_all()
+        else:
+            text = (self.get_text_format(Vte.Format.TEXT) or "")
+        return "\n".join(line.rstrip() for line in text.rstrip().splitlines())
+
     def selection(self):
         return self.get_text_selected(Vte.Format.TEXT) if self.get_has_selection() else ""
 

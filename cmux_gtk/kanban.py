@@ -87,6 +87,9 @@ def tasks(info):
         if "result" in t and t["result"] not in RESULT_IDS:
             keep(t, "result")
             del t["result"]
+        if "claim" in t and not (isinstance(t["claim"], dict) and isinstance(t["claim"].get("terminal"), str)):
+            keep(t, "claim")
+            del t["claim"]  # who is working on it: a hand edit left something this build cannot follow
         if "resolved_at" in t and (t.get("result") != "ok" or when(t, "resolved_at") is None):
             keep(t, "resolved_at")
             del t["resolved_at"]  # only an OK answer is a resolution, and it needs a real time
@@ -226,6 +229,7 @@ def resolve(info, task_id, result):
     task["column"] = "done" if result == "ok" else "doing"
     if result == "ok":
         task["resolved_at"] = now()
+        task.pop("claim", None)
     return True
 
 
@@ -244,12 +248,38 @@ def delete(info, task_id):
 
 
 def move(info, task_id, col):
-    """Give the task `col`'s status. Its place in the column is fixed by its creation time."""
+    """Give the task `col`'s status. Its place in the column is fixed by its creation time. A task that is Done is
+    nobody's work any more, so it loses its claim."""
     task = find(info, task_id)
     if task is None or col not in COLUMN_IDS:
         return False
     task["column"] = col
+    if col == "done":
+        task.pop("claim", None)
     return True
+
+
+def claim(info, task_id, terminal, agent):
+    """Record that the agent in `terminal` works on the task, and put it In progress."""
+    task = find(info, task_id)
+    if task is None or not terminal:
+        return False
+    task["claim"] = {"terminal": terminal, "agent": " ".join(str(agent or "agent").split())[:40], "at": now()}
+    task["column"] = "doing"
+    return True
+
+
+def release(info, task_id):
+    task = find(info, task_id)
+    had = task is not None and "claim" in task
+    if had:
+        del task["claim"]
+    return had
+
+
+def claimed_by(info, terminals):
+    """The tasks in progress claimed by a terminal, given all the ids it goes by, oldest first."""
+    return [t for t in column(info, "doing") if t.get("claim", {}).get("terminal") in terminals]
 
 
 def date_text(task, key="created_at"):
@@ -431,6 +461,15 @@ class KanbanPanel(Gtk.Box):
                                       lines=3, ellipsize=Pango.EllipsizeMode.END, css_classes=["dim-label", "caption"]))
         for line in stamps(task, wide):
             text.append(Gtk.Label(label=line, xalign=0, wrap=True, css_classes=["dim-label", "caption"]))
+        claim = task.get("claim")
+        if claim:  # who works on it: a click goes to that terminal
+            alive = self.win.terminal_surface(claim["terminal"]) is not None
+            who = Gtk.Button(label=f"● {claim.get('agent') or 'agent'}" + ("" if alive else " (gone)"), halign=Gtk.Align.START,
+                             sensitive=alive, css_classes=["flat", "caption"],
+                             tooltip_text="Go to the terminal working on this task" if alive else "That terminal is closed")
+            who.update_property([Gtk.AccessibleProperty.LABEL], [f"Go to the agent working on {task['title']}"])
+            who.connect("clicked", lambda _b, t=claim["terminal"]: self.win.focus_terminal(t))
+            text.append(who)
         if waiting:  # the card's answer comes back from here: OK finishes it, Failed sends it back to work
             answer = Gtk.Box(spacing=4)
             for result, label, css in (("ok", "✓ OK", "resolve-ok"), ("failed", "✗ Failed", "resolve-failed")):
@@ -452,6 +491,8 @@ class KanbanPanel(Gtk.Box):
         entries += [(f"Move to {label}", lambda c=c: move(info(), ident, c) and self.changed()) for c, label in COLUMNS if c != task["column"]]
         if waiting:
             entries += [(f"Resolve: {label}", lambda r=r: resolve(info(), ident, r) and self.changed()) for r, label in RESULTS]
+        if "claim" in task:
+            entries.append(("Release Claim", lambda: release(info(), ident) and self.changed()))
         if "result" in task:
             entries.append(("Clear Result", lambda: clear_result(info(), ident) and self.changed()))
         entries += [(f"Priority: {label}", lambda p=p: set_priority(info(), ident, p) and self.changed())
