@@ -9,6 +9,10 @@ if sys.argv[1:2] == ["tasks"]:  # the Tasks board CLI: no window, no GTK applica
     from cmux_gtk.tasks_cli import main
     sys.exit(main(sys.argv[2:]))
 
+if sys.argv[1:2] == ["log"]:  # the session log CLI, same machinery
+    from cmux_gtk.tasks_cli import main
+    sys.exit(main(sys.argv[2:], "log"))
+
 from cmux_gtk.app import main  # noqa: E402
 
 sys.exit(main())

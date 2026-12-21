@@ -71,6 +71,10 @@ ACTIONS = [
     # Terminal
     ("clear-scrollback", "Clear Scrollback", ["<Ctrl><Shift>k"]),
     ("copy", "Copy", ["<Ctrl><Shift>c"]),
+    ("copy-code", "Copy Code from the Agent's Last Answer…", ["<Ctrl><Shift>y"]),
+    ("copy-answer", "Copy the Agent's Last Answer", ["<Ctrl><Shift><Alt>y"]),
+    ("copy-screen", "Copy Visible Screen", ["<Ctrl><Shift><Alt>c"]),
+    ("copy-scrollback", "Copy Whole Scrollback", ["<Ctrl><Shift><Alt>a"]),
     ("paste", "Paste", ["<Ctrl><Shift>v"]),
     ("zoom-in", "Increase Font Size", ["<Ctrl>plus", "<Ctrl>equal", "<Ctrl>KP_Add"]),
     ("zoom-out", "Decrease Font Size", ["<Ctrl>minus", "<Ctrl>KP_Subtract"]),
@@ -83,6 +87,7 @@ ACTIONS = [
     ("settings", "Settings", ["<Ctrl>comma"]),
     ("reload-config", "Reload Configuration", ["<Ctrl><Shift>comma"]),
     ("quit", "Quit", ["<Ctrl><Shift>q"]),
+    ("quit-all", "Quit and End Everything", []),
 ]
 # Workspace 1–8 and last (Mac ⌘1–9), tab 1–8 and last (Mac ⌃1–9).
 ACTIONS += [(f"workspace-{n}", f"Workspace {n}" if n < 9 else "Last Workspace", [f"<Alt>{n}"]) for n in range(1, 10)]

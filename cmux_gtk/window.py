@@ -10,18 +10,20 @@ import threading
 import time
 import uuid
 
-from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
 
 from . import __version__, history, layouts, organize, procs, restore, theme
 from .actions import ACTIONS, accels
 from .browser import Browser, import_browser
+from . import codeblocks
 from .conn import PROTOCOL, Conn, active, current_tab, focused_tab, main_screen, tabs_of, unread, ws_key
 from .dock import DockPanel
 from .feed import FeedPanel
 from .files import FilesPanel
-from .kanban import KanbanPanel
+from .kanban import KanbanPanel, claimed_by, move as move_task
+from .log import LogPanel
 from .metadata import Metadata, git_info
-from .notifications import NotificationCenter, NotificationsPopover, play_sound
+from .notifications import NotificationCenter, NotificationsPopover, ago, play_sound
 from .palette import BUILTINS, CommandPalette, custom_actions, custom_commands, group_config, user_config
 from .screens import ScreenView, ancestors, layout_shape, leaves, splits  # noqa: F401  (tests import these here)
 from .search import SearchPanel
@@ -89,6 +91,7 @@ class Window(Adw.ApplicationWindow):
         self.surfaces, self.rows, self.row_order = {}, {}, []
         self.dock_focused = None  # the Dock pane holding keyboard focus, if any
         self.agents, self.titles = {}, {}
+        self.agent_since, self.stuck_warned = {}, set()  # surface -> when its agent state last changed; surfaces already warned about
         self.tree = self.ctl = self.active_pane = self.focused = self.focus_target = self.window_dock = None
         self.dock_fixes = 0
         self.closed = self.refresh_pending = self.refresh_dirty = self.render_queued = self.sidebar_queued = False
@@ -96,6 +99,7 @@ class Window(Adw.ApplicationWindow):
         self.reordering, self.after_connect, self.ephemeral, self.proxies = False, [], set(), {}
         self.notifications = NotificationCenter(self)
         self.meta = Metadata(self)
+        GLib.timeout_add_seconds(30, self.agent_tick)
         self.restore_checked, self.captured = False, {}  # restore.py: decided for this connection; terminal -> saved revision
         GLib.timeout_add_seconds(restore.AUTOSAVE_SECONDS, restore.autosave, self)
         self.terminal_menu = self.make_terminal_menu()
@@ -133,7 +137,8 @@ class Window(Adw.ApplicationWindow):
         menu = Gio.Menu()
         for label, action in (("New Window", "win.new-window"), ("Command Palette", "win.command-palette"),
                               ("Reopen Last Closed", "win.reopen-closed"), ("Terminals Without a Tab…", "win.unplaced-terminals"),
-                              ("Settings", "win.settings"), ("Reload Configuration", "win.reload-config"), ("About cmux", "win.about")):
+                              ("Settings", "win.settings"), ("Reload Configuration", "win.reload-config"), ("About cmux", "win.about"),
+                              ("Quit and End Everything…", "win.quit-all")):
             menu.append(label, action)
         header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, primary=True, tooltip_text="Main Menu"))
         header.pack_end(icon_button("system-search-symbolic", "Command Palette", "win.command-palette"))
@@ -187,7 +192,11 @@ class Window(Adw.ApplicationWindow):
         self.right.append(self.right_stack)
         # Tasks is its own panel, opened by the button beside the bell, without the Dock/Feed/Files/Find tabs.
         tasks_header = Gtk.Box(spacing=6, css_classes=["right-header"])
-        tasks_header.append(Gtk.Label(label="Tasks", xalign=0, margin_start=6, css_classes=["heading"]))
+        self.log_panel = LogPanel(self)
+        self.tasks_stack = Gtk.Stack(vexpand=True)
+        self.tasks_stack.add_titled(self.kanban_panel, "tasks", "Tasks")
+        self.tasks_stack.add_titled(self.log_panel, "log", "Log")
+        tasks_header.append(Gtk.StackSwitcher(stack=self.tasks_stack))
         # Keyboard focus stays in the terminal after a click on these, as on the header buttons beside the bell.
         self.tasks_pin = Gtk.ToggleButton(icon_name="view-pin-symbolic", active=bool(self.settings.get("tasks_pinned")),
                                           focus_on_click=False, css_classes=["flat", "circular", "tasks-pin"])
@@ -203,13 +212,15 @@ class Window(Adw.ApplicationWindow):
         views.append(as_columns)
         views.append(as_list)
         tasks_header.append(views)
+        self.tasks_stack.connect("notify::visible-child-name", lambda *_: (views.set_visible(self.tasks_stack.get_visible_child_name() == "tasks"),
+                                                                          self.on_right_mode()))
         self.tasks_pin.set_tooltip_text("Unlock the Tasks panel width" if self.tasks_pin.get_active() else "Lock the Tasks panel width")
         hide_tasks = Gtk.Button(icon_name="window-close-symbolic", tooltip_text="Hide Tasks", css_classes=["flat", "circular"])
         hide_tasks.connect("clicked", lambda _b: self.show_right(None))
         tasks_header.append(hide_tasks)
         self.tasks_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, vexpand=True, visible=False)
         self.tasks_box.append(tasks_header)
-        self.tasks_box.append(self.kanban_panel)
+        self.tasks_box.append(self.tasks_stack)
         self.right.append(self.tasks_box)
         self.right_tabs = (right_header, self.right_stack)
         self.right.set_size_request(280, -1)
@@ -296,7 +307,7 @@ class Window(Adw.ApplicationWindow):
 
     def on_agents(self, msg):
         for agent in (msg.get("data") or {}).get("agents", []):
-            self.agents[agent["surface"]] = agent["state"]
+            self.set_agent(agent["surface"], agent["state"])
         self.queue_render()
 
     def on_lost(self):
@@ -311,6 +322,8 @@ class Window(Adw.ApplicationWindow):
         self.refresh_pending = self.refresh_dirty = False
         self.titles.clear()
         self.agents.clear()
+        self.agent_since.clear()
+        self.stuck_warned.clear()
         if not self.closed:
             self.status("Session disconnected", "The cmux-tui server closed the connection.", ("Reconnect", self.reconnect))
 
@@ -320,7 +333,7 @@ class Window(Adw.ApplicationWindow):
             self.titles[ev["surface"]] = ev["title"]
             self.queue_render()
         elif kind == "agent-changed":
-            self.agents[ev["surface"]] = ev["state"]
+            self.set_agent(ev["surface"], ev["state"])
             self.queue_render()
         elif kind == "notification":
             self.on_notification(ev)
@@ -686,6 +699,7 @@ class Window(Adw.ApplicationWindow):
                 self.files_panel.start(self.project_root())
             elif mode == "kanban":
                 self.kanban_panel.refresh()
+                self.log_panel.refresh()
 
     def on_state_file(self, *_):
         if not self.state_reload:  # one reload per burst of events: a save is a write, a rename and a hint
@@ -715,6 +729,7 @@ class Window(Adw.ApplicationWindow):
             return
         if self.right_mode() == "kanban":
             self.kanban_panel.refresh()
+            self.log_panel.refresh()
 
     def on_feed_changed(self):
         feed = self.app.feed
@@ -722,6 +737,7 @@ class Window(Adw.ApplicationWindow):
         page = self.right_stack.get_page(self.feed_panel)
         page.set_title(f"Feed {pending}" if pending else "Feed")
         page.set_needs_attention(bool(pending))
+        self.queue_render()  # panes and tabs waiting for an answer light up (or clear)
         if self.right_mode() == "feed":
             self.feed_panel.refresh()
 
@@ -810,6 +826,94 @@ class Window(Adw.ApplicationWindow):
         if state == "idle" and unread(tab):
             return "done"
         return state if state in ("working", "blocked") else None
+
+    def needs_input(self, tab):
+        """True when the agent in this tab waits for the person: it is blocked, or the Feed holds its permission request."""
+        if self.agents.get(tab["surface"]) == "blocked":
+            return True
+        feed, terminal = self.app.feed, tab.get("terminal_id")
+        return bool(feed and terminal and any(i["request"].get("terminal_id") == terminal for i in feed.requests.values()))
+
+    def set_agent(self, surface, state):
+        """Record an agent's state and when it changed (shown as "Done · 12m"). A turn that just ended offers to finish
+        the task its terminal claimed."""
+        old = self.agents.get(surface)
+        self.agents[surface] = state
+        if old != state:
+            self.agent_since[surface] = time.time()
+            self.stuck_warned.discard(surface)
+            if old == "working" and state == "idle":
+                self.offer_done(surface)
+
+    def agent_age(self, tab):
+        """Seconds since this tab's agent last changed state, or None when it has none. Counted from when this window
+        first saw it, so after a restart it starts again."""
+        since = self.agent_since.get(tab["surface"])
+        return since and time.time() - since
+
+    def terminal_ids(self, tab):
+        return {i for i in (tab.get("terminal_resource_id"), tab.get("content_resource_id")) if i}
+
+    def terminal_surface(self, terminal_id):
+        for ws in (self.tree or {}).get("workspaces", []):
+            for _pane, tab in tabs_of(ws):
+                if terminal_id in self.terminal_ids(tab):
+                    return tab["surface"]
+        return None
+
+    def focus_terminal(self, terminal_id):
+        surface = self.terminal_surface(terminal_id)
+        if surface is None:
+            return self.toast("That terminal is closed")
+        self.jump_to_surface(surface)
+
+    def offer_done(self, surface):
+        loc = locate(self.tree, surface)
+        if loc is None:
+            return
+        ws, _pane, tab, _index = loc
+        info = self.state["workspaces"].get(ws_key(ws), {})
+        found = claimed_by(info, self.terminal_ids(tab))
+        if not found:
+            return
+        task = found[0]
+
+        def finish():
+            if move_task(self.workspace_info(ws_key(ws)), task["id"], "done"):
+                self.save_state()
+                self.tasks_changed()
+        self.toast(f"{task['claim'].get('agent') or 'The agent'} stopped. Is #{task['number']} done?", ("Move to Done", finish))
+
+    def agent_tick(self):
+        """Every 30 s: redraw the ages on the cards and warn once about an agent that has been working too long."""
+        if self.closed:
+            return GLib.SOURCE_REMOVE
+        if self.agent_since and self.connected():
+            self.queue_sidebar()
+            feed = getattr(self.app, "feed", None)
+            if self.right_mode() == "feed" and not (feed and feed.requests):  # a rebuild would drop what is typed in a request
+                self.feed_panel.refresh()
+        limit = self.settings["agent_stuck_minutes"] * 60
+        for surface, state in list(self.agents.items()):
+            if limit > 0 and state == "working" and surface not in self.stuck_warned and time.time() - self.agent_since.get(surface, time.time()) >= limit:
+                self.stuck_warned.add(surface)
+                self.warn_stuck(surface, limit)
+        return GLib.SOURCE_CONTINUE
+
+    def warn_stuck(self, surface, limit):
+        loc = locate(self.tree, surface)
+        if loc is None:
+            return
+        ws, _pane, tab, _index = loc
+        title = f"Agent working for over {ago(limit)}"
+        where = f"{self.tab_title(tab)} · {self.workspace_title(ws)}"
+        self.toast(f"{title}: {where}", ("Go", lambda: self.jump_to_surface(surface)))
+        if self.settings["notification_sound"] and not self.is_active():
+            play_sound()
+        if self.settings["desktop_notifications"] and not self.is_active():
+            note = Gio.Notification.new(title)
+            note.set_body(where)
+            self.app.send_notification(f"cmux-{self.session}-stuck-{surface}", note)
 
     def workspace_info(self, key):
         return self.state["workspaces"].setdefault(key, {})
@@ -2085,6 +2189,73 @@ class Window(Adw.ApplicationWindow):
         if widget:
             widget.copy()
 
+    def copy_text(self, scrollback):
+        """Put the focused terminal's screen (or all of its scrollback) on the clipboard: the way to take a long answer."""
+        widget = self.focused_widget()
+        if not widget or widget.kind != "pty":
+            return
+        text = widget.text(scrollback)
+        if not text:
+            return self.toast("Nothing to copy")
+        self.get_clipboard().set(text)
+        lines = text.count("\n") + 1
+        self.toast(f"Copied {lines} line{'s' if lines != 1 else ''}")
+
+    def last_answer(self):
+        """The focused terminal's agent's last answer as it wrote it (Claude Code's transcript), or None with a toast."""
+        tab = focused_tab(self.active_ws()) if self.active_ws() else None
+        path = tab and codeblocks.transcript_for(self.terminal_ids(tab), self.meta.cwd.get(tab["surface"]))
+        text = path and codeblocks.last_answer(path)
+        if not text:
+            self.toast("No Claude Code answer found for this terminal")
+        return text
+
+    def put_on_clipboard(self, text, what):
+        self.get_clipboard().set(text)
+        lines = text.count("\n") + 1
+        self.toast(f"Copied {what} ({lines} line{'s' if lines != 1 else ''})")
+
+    def act_copy_answer(self):
+        text = self.last_answer()
+        if text:
+            self.put_on_clipboard(text, "the last answer")
+
+    def act_copy_code(self):
+        """The code blocks of the agent's last answer: one is copied at once, several are listed to pick from."""
+        text = self.last_answer()
+        found = text and codeblocks.blocks(text)
+        if text and not found:
+            return self.toast("The last answer has no code blocks")
+        if not found:
+            return
+        if len(found) == 1:
+            return self.put_on_clipboard(found[0][1], f"the {found[0][0] or 'code'} block")
+        popover = Gtk.Popover(autohide=True)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, margin_top=6, margin_bottom=6, margin_start=6, margin_end=6)
+        box.append(Gtk.Label(label="Copy which block?", xalign=0, css_classes=["heading"], margin_bottom=4))
+        choices = [(f"{lang or 'code'} · {code.count(chr(10)) + 1} lines", code.strip().split("\n")[0], code, f"the {lang or 'code'} block")
+                   for lang, code in found]
+        choices.append((f"All {len(found)} blocks", "", "\n\n".join(code for _l, code in found), "all the blocks"))
+        for title, preview, code, what in choices:
+            inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            inner.append(Gtk.Label(label=title, xalign=0))
+            if preview:
+                inner.append(Gtk.Label(label=preview, xalign=0, max_width_chars=48, ellipsize=Pango.EllipsizeMode.END,
+                                       css_classes=["dim-label", "caption", "monospace"]))
+            button = Gtk.Button(child=inner, css_classes=["flat"])
+            button.connect("clicked", lambda _b, code=code, what=what: (popover.popdown(), self.put_on_clipboard(code, what)))
+            box.append(button)
+        popover.set_child(box)
+        popover.set_parent(self.content)
+        popover.connect("closed", lambda p: GLib.idle_add(p.unparent))
+        popover.popup()
+
+    def act_copy_screen(self):
+        self.copy_text(False)
+
+    def act_copy_scrollback(self):
+        self.copy_text(True)
+
     def act_paste(self):
         widget = self.focused_widget()
         if widget:
@@ -2199,6 +2370,47 @@ class Window(Adw.ApplicationWindow):
 
     def act_quit(self):
         self.app.quit()
+
+    def act_quit_all(self):
+        """Quit leaves every terminal and the cmux-tui server running for the next launch. This ends them: each terminal
+        of the session (with a tab or without), the server, and what they left running, then quits."""
+        def listed(reply):
+            ids = [t["id"] for t in reply.get("result") or []] if reply.get("ok") else []
+            count, megabytes = procs.summary(procs.listing(ids))
+            dialog = Adw.AlertDialog(
+                heading="Quit and end everything?",
+                body=f"{len(ids)} terminal{'s' if len(ids) != 1 else ''} ({count} process{'es' if count != 1 else ''}, about "
+                     f"{megabytes} MB), agents included, and the cmux-tui server will stop. Unsaved work in them is lost. "
+                     "Workspaces, their settings and Tasks boards stay.")
+            dialog.add_response("cancel", "Cancel")
+            dialog.add_response("end", "End Everything and Quit")
+            dialog.set_response_appearance("end", Adw.ResponseAppearance.DESTRUCTIVE)
+            dialog.set_default_response("cancel")
+            dialog.connect("response", lambda _d, r: r == "end" and self.end_everything(ids))
+            dialog.present(self)
+        self.ctl.request("terminal.list", listed)
+
+    def end_everything(self, ids):
+        from .app import server_exe  # app imports this module
+        left = [len(ids)]
+
+        def closed(_reply=None):
+            left[0] -= 1
+            if left[0] <= 0:
+                threading.Thread(target=stop, daemon=True).start()
+
+        def stop():
+            exe = server_exe()
+            try:  # stopping the server alone leaves its terminals running; they are closed first
+                exe and subprocess.run([exe, "server", "stop", "--socket", self.path], capture_output=True, timeout=30)
+            except (OSError, subprocess.TimeoutExpired):
+                pass  # quitting still ends what it can
+            procs.end(procs.listing(ids))  # a program that started its own session outlives its terminal's close
+            GLib.idle_add(self.app.quit)
+        for tid in ids:
+            self.ctl.request("terminal.close", closed, idempotency_key=f"cmux-gtk-close-{tid}", terminal=tid)
+        if not ids:
+            closed()
 
     def act_about(self):
         Adw.AboutDialog(application_name="cmux", application_icon="com.cmuxterm.gtk", developer_name="Manaflow", version=__version__,

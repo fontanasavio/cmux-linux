@@ -5,7 +5,7 @@ from gi.repository import Adw, Gdk, Gtk
 
 from . import theme
 from .actions import ACTIONS, accels
-from .feed import AGENTS, agent_hook_installed, hook_installed, set_agent_hook, set_hook
+from .feed import AGENTS, agent_hook_installed, hook_installed, set_agent_hook, set_hint_hook, set_hook
 
 ENGINES = [("Google", "https://www.google.com/search?q=%s"), ("DuckDuckGo", "https://duckduckgo.com/?q=%s"),
            ("Bing", "https://www.bing.com/search?q=%s"), ("Kagi", "https://kagi.com/search?q=%s")]
@@ -21,11 +21,15 @@ class SettingsDialog(Adw.PreferencesDialog):
         self.app, self.settings = app, app.settings
 
         page = Adw.PreferencesPage(title="General", icon_name="preferences-system-symbolic")
-        look = Adw.PreferencesGroup(title="Appearance", description="Defaults come from your Ghostty config, like cmux on macOS.")
-        names = ["Ghostty config"] + theme.theme_names()
+        look = Adw.PreferencesGroup(title="Appearance", description="Defaults come from your Ghostty config, like cmux on macOS. "
+                                    "Follow system switches between cmux Light and cmux Dark with the desktop.")
+        names = ["Ghostty config", "Follow system (light/dark)"] + theme.theme_names()
+        values = ["", theme.FOLLOW] + names[2:]
+        current = self.settings["theme"]
         themes = Adw.ComboRow(title="Theme", model=Gtk.StringList.new(names), enable_search=True)
-        themes.set_selected(names.index(self.settings["theme"]) if self.settings["theme"] in names else 0)
-        themes.connect("notify::selected", lambda row, _p: self.set("theme", "" if row.get_selected() == 0 else names[row.get_selected()]))
+        # a custom light:/dark: pair shows as Follow system and is kept until another entry is picked
+        themes.set_selected(values.index(current) if current in values else 1 if "light:" in current or "dark:" in current else 0)
+        themes.connect("notify::selected", lambda row, _p: self.set("theme", values[row.get_selected()]))
         look.add(themes)
         font_row = Adw.ActionRow(title="Font", subtitle="Empty uses the Ghostty config")
         font = Gtk.FontDialogButton(dialog=Gtk.FontDialog(), valign=Gtk.Align.CENTER, use_font=True)
@@ -69,6 +73,12 @@ class SettingsDialog(Adw.PreferencesDialog):
         notes = Adw.PreferencesGroup(title="Notifications")
         notes.add(self.switch("desktop_notifications", "Desktop pop-ups while cmux is in the background (off with sound on: sound only)"))
         notes.add(self.switch("notification_sound", "Play a sound for notifications and agent requests you are not looking at"))
+        stuck = Adw.SpinRow.new_with_range(0, 600, 5)
+        stuck.set_title("Warn when an agent has been working for (minutes)")
+        stuck.set_subtitle("Once per run; 0 never warns")
+        stuck.set_value(self.settings["agent_stuck_minutes"])
+        stuck.connect("notify::value", lambda row, _p: self.set("agent_stuck_minutes", int(row.get_value())))
+        notes.add(stuck)
         feed_row = Adw.SwitchRow(title="Answer Claude Code permission requests in the Feed",
                                  subtitle="Adds a PermissionRequest hook to ~/.claude/settings.json (a backup is kept). "
                                           "Other PermissionRequest hooks still run; without an answer here, Claude asks as usual.",
@@ -81,6 +91,19 @@ class SettingsDialog(Adw.PreferencesDialog):
                 self.add_toast(Adw.Toast(title=str(e)))
         feed_row.connect("notify::active", toggled)
         notes.add(feed_row)
+        hint_row = Adw.SwitchRow(title="Tell Claude Code about cmux",
+                                 subtitle="A SessionStart hook in ~/.claude/settings.json tells Claude Code started in a cmux "
+                                          "terminal about the Tasks board and `cmux-gtk tasks`. Elsewhere it says nothing.",
+                                 active=self.settings["agent_hint"])
+
+        def hint_toggled(row, _pspec):
+            try:
+                set_hint_hook(row.get_active())
+            except (OSError, ValueError) as e:
+                return self.add_toast(Adw.Toast(title=str(e)))
+            self.set("agent_hint", row.get_active())
+        hint_row.connect("notify::active", hint_toggled)
+        notes.add(hint_row)
         for name, (label, binary, rel, _event, _timeout) in AGENTS.items():
             if not shutil.which(binary) and not agent_hook_installed(name):
                 continue  # offered only for agents on this machine

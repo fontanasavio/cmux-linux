@@ -15,7 +15,7 @@ from . import theme  # noqa: E402
 from .actions import ACTIONS, accels  # noqa: E402
 from . import __version__  # noqa: E402
 from .conn import reachable, socket_path  # noqa: E402
-from .feed import FeedService, describe, kind_of  # noqa: E402
+from .feed import FeedService, describe, kind_of, set_hint_hook  # noqa: E402
 from .notifications import play_sound  # noqa: E402
 from .sidebar import STRIPE_CSS  # noqa: E402
 from .store import settings_file  # noqa: E402
@@ -29,17 +29,24 @@ if not Gio.Application.id_is_valid(APP_ID):
 REPO_TARGET = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".build", "cmux", "cmux-tui", "target"))
 
 
+def server_exe():
+    candidates = [os.path.expanduser("~/.local/bin/cmux-tui")] + [os.path.join(REPO_TARGET, kind, "cmux-tui") for kind in ("release", "debug")]
+    return os.environ.get("CMUX_TUI_BIN") or shutil.which("cmux-tui") or next((p for p in candidates if os.access(p, os.X_OK)), None)
+
+
 def start_server(session, path, ready):
     """Start `cmux-tui server start` when the session socket is missing, then call ready()."""
     if reachable(path):
         return ready()
-    candidates = [os.path.expanduser("~/.local/bin/cmux-tui")] + [os.path.join(REPO_TARGET, kind, "cmux-tui") for kind in ("release", "debug")]
-    exe = os.environ.get("CMUX_TUI_BIN") or shutil.which("cmux-tui") or next((p for p in candidates if os.access(p, os.X_OK)), None)
+    exe = server_exe()
     if exe is None:
         return ready()  # the window reports the missing socket
     try:
         launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.STDOUT_SILENCE)
         launcher.set_cwd(os.path.expanduser("~"))  # a terminal the server starts without a cwd opens here, not where cmux-gtk was run from
+        # The server's terminals are Ghostty's, not VTE's. A VTE_VERSION inherited from a launch in GNOME Terminal makes
+        # /etc/profile.d/vte-2.91.sh write its own PS0 before Ghostty's, and together they print "__ghostty_preexec_hook; }".
+        launcher.unsetenv("VTE_VERSION")
         launcher.spawnv([exe, "server", "start", "--session", session])
     except GLib.Error as e:
         print(f"cmux: cannot start {exe}: {e.message}", file=sys.stderr)
@@ -74,15 +81,25 @@ def parse_args(argv):
     parser.add_argument("--title", help="name for the new workspace")
     parser.add_argument("--hold", action="store_true", help="keep the terminal open after the command ends")
     parser.add_argument("-e", "-x", "--command", nargs=argparse.REMAINDER, help="run this command in a new workspace")
-    if "--" in argv:  # `cmux-gtk [options] -- command args` is the same as -e
-        cut = argv.index("--")
-        argv = argv[:cut] + ["-e", *argv[cut + 1:]]
+    # Everything after -e/-x/--command, or after a bare `--` when no such flag came first, is the command, kept as typed:
+    # argparse would stop at a `--` inside it (`-e git log -- file`) and leave the rest unparsed.
+    flags = [i for i, a in enumerate(argv) if a in ("-e", "-x", "--command") or a.startswith("--command=")]
+    cut = next((i for i, a in enumerate(argv) if a == "--"), None)
+    command = None
+    if flags and (cut is None or flags[0] < cut):
+        first = flags[0]
+        command = ([argv[first].partition("=")[2]] if argv[first].startswith("--command=") else []) + argv[first + 1:]
+        argv = argv[:first]
+    elif cut is not None:
+        command, argv = argv[cut + 1:], argv[:cut]
     try:
         args, unknown = parser.parse_known_args(argv)
     except argparse.ArgumentError as e:
         raise CliError(str(e)) from None
     if unknown:
         raise CliError(f"unrecognized arguments: {' '.join(unknown)}")
+    if command is not None:
+        args.command = command
     if args.command == []:
         raise CliError("-e needs a command")
     args.help_text = parser.format_help()
@@ -148,12 +165,18 @@ class App(Adw.Application):
         # The Feed socket belongs to the single app instance; a --socket dev instance must not take it over.
         if self.unique or os.environ.get("CMUX_GTK_FEED_SOCKET"):
             self.feed = FeedService(self)
+        if self.unique:  # the installed app keeps Claude Code's hint hook as Settings says; a dev instance leaves it alone
+            try:
+                set_hint_hook(self.settings["agent_hint"])
+            except (OSError, ValueError) as e:  # an unreadable ~/.claude/settings.json is never overwritten
+                print(f"cmux: agent hint: {e}", file=sys.stderr)
         css = Gtk.CssProvider()
         css.load_from_path(os.path.join(os.path.dirname(__file__), "style.css"))
         stripes = Gtk.CssProvider()
         stripes.load_from_string(STRIPE_CSS)
         for provider in (css, stripes):
             Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        Gtk.IconTheme.get_for_display(Gdk.Display.get_default()).add_search_path(os.path.join(os.path.dirname(__file__), "icons"))
         self.apply_settings()
         if self.socket or self.session:
             return self.open_window(self.session or "main", self.socket, then)
@@ -239,9 +262,17 @@ class App(Adw.Application):
 
     def apply_settings(self):
         manager = Adw.StyleManager.get_default()
-        manager.set_color_scheme(Adw.ColorScheme.DEFAULT)  # read the desktop preference for `theme = light:A,dark:B`
-        self.theme = theme.load(self.settings["theme"], manager.get_dark())
-        manager.set_color_scheme(Adw.ColorScheme.FORCE_DARK if theme.is_dark(self.theme) else Adw.ColorScheme.FORCE_LIGHT)
+        if not getattr(self, "dark_hooked", False):  # restyle live when the desktop flips light/dark
+            self.dark_hooked = True
+            manager.connect("notify::dark", self.on_dark_changed)
+        self.applying = True  # our own scheme changes below also notify `dark`
+        try:
+            manager.set_color_scheme(Adw.ColorScheme.DEFAULT)  # read the desktop preference for `theme = light:A,dark:B`
+            self.theme = theme.load(self.settings["theme"], manager.get_dark())
+            if not theme.follows_system(self.settings["theme"]):  # following keeps DEFAULT so the chrome tracks the desktop
+                manager.set_color_scheme(Adw.ColorScheme.FORCE_DARK if theme.is_dark(self.theme) else Adw.ColorScheme.FORCE_LIGHT)
+        finally:
+            self.applying = False
         for name, _label, _defaults in ACTIONS:
             self.set_accels_for_action(f"win.{name}", accels(self.settings, name))
         padding = [int(v) if v.isdigit() else 2 for v in (str(self.theme.get(k, "2")).split(",")[0].strip() for k in ("window-padding-y", "window-padding-x"))]
@@ -251,6 +282,10 @@ class App(Adw.Application):
         self.padding_css.load_from_string(f"vte-terminal {{ padding: {padding[0]}px {padding[1]}px; }}")  # Ghostty window-padding
         for win in self.windows():
             win.apply_settings()
+
+    def on_dark_changed(self, _manager, _pspec):
+        if not self.applying and theme.follows_system(self.settings["theme"]):
+            self.apply_settings()
 
 
 def main(argv=None):

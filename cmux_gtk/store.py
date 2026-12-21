@@ -17,6 +17,8 @@ SETTINGS_DEFAULTS = {
     "scrollback": 10000,
     "desktop_notifications": True,
     "notification_sound": True,
+    "agent_stuck_minutes": 30,  # warn once when an agent has been working this long; 0 never warns
+    "agent_hint": True,  # a SessionStart hook tells Claude Code, started in a cmux terminal, about the Tasks board
     "shared_dock": False,
     # Closing a workspace ends its terminals, as on macOS, so nothing keeps running unseen and using memory. On: they stay
     # (Terminals Without a Tab) and Reopen Closed Workspace puts them back with their process and screen.
@@ -138,7 +140,7 @@ def merge_disk(mine, base, disk):
             now, then, there = ours.get(field, _MISSING), was.get(field, _MISSING), theirs.get(field, _MISSING)
             if there == then:
                 continue  # nothing new on disk for this field
-            if field == "kanban" and now != then:  # both sides touched the board: merge card by card
+            if field in ("kanban", "log") and now != then:  # both sides touched the board or the log: merge entry by entry
                 merged = merge_cards(now, then, there)
                 if merged is not None:
                     if merged != now:

@@ -361,9 +361,71 @@ class HelperTest(unittest.TestCase):
         args = parse_args(["--working-directory", "/tmp", "--title", "logs", "-e", "tail", "-f", "x.log"])
         self.assertEqual((args.working_directory, args.title, args.command), ("/tmp", "logs", ["tail", "-f", "x.log"]))
         self.assertEqual(parse_args(["--", "htop", "-d", "5"]).command, ["htop", "-d", "5"])
+        # a `--` inside the command belongs to the command
+        self.assertEqual(parse_args(["-e", "git", "log", "--", "file"]).command, ["git", "log", "--", "file"])
+        self.assertEqual(parse_args(["--", "git", "log", "--", "file"]).command, ["git", "log", "--", "file"])
+        self.assertEqual(parse_args(["--title", "t", "-e", "npm", "run", "x", "--", "--flag"]).command, ["npm", "run", "x", "--", "--flag"])
+        self.assertEqual(parse_args(["--command=top", "-b"]).command, ["top", "-b"])
         for bad in (["--bogus"], ["-e"], ["--session"]):
             with self.assertRaises(CliError):
                 parse_args(bad)
+
+    def test_code_blocks_come_from_the_last_answer_of_the_transcript(self):
+        from cmux_gtk import codeblocks
+        text = "Run:\n\n```bash\nls -la\n```\n\nthen\n\n  ```sql\n  SELECT 1;\n  ```\n"
+        self.assertEqual(codeblocks.blocks(text), [("bash", "ls -la"), ("sql", "SELECT 1;")])
+        self.assertEqual(codeblocks.blocks("no code here"), [])
+
+        def line(kind, content, **extra):
+            return json.dumps({"type": kind, "message": {"content": content}, **extra})
+        path = os.path.join(tempfile.mkdtemp(prefix="cmux-gtk-transcript-"), "s.jsonl")
+        self.addCleanup(shutil.rmtree, os.path.dirname(path), ignore_errors=True)
+        rows = [line("assistant", [{"type": "text", "text": "old answer"}]),
+                line("user", "next question"),
+                line("assistant", [{"type": "text", "text": "part one"}, {"type": "tool_use", "name": "Bash"}]),
+                line("user", [{"type": "tool_result", "content": "ok"}]),
+                line("assistant", [{"type": "text", "text": "side"}], isSidechain=True),
+                line("assistant", [{"type": "text", "text": "part two"}]), "not json"]
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(rows) + "\n")
+        self.assertEqual(codeblocks.last_answer(path), "part one\n\npart two")
+        self.assertEqual(codeblocks.last_answer(path + ".missing"), "")
+        # a transcript far bigger than the tail is read from its end, and its first, cut line is dropped
+        with unittest.mock.patch.object(codeblocks, "TAIL_BYTES", 400):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(line("assistant", [{"type": "text", "text": "x" * 5000}]) + "\n")
+                f.write(line("assistant", [{"type": "text", "text": "the end"}]) + "\n")
+            self.assertEqual(codeblocks.last_answer(path), "the end")
+
+    def test_the_session_hint_tells_the_agent_about_claims_and_the_log_only_inside_cmux(self):
+        from cmux_gtk import agent_hint
+        self.assertIsNone(agent_hint.output({}))
+        with unittest.mock.patch.object(agent_hint, "recent_log", return_value=""):
+            context = agent_hint.output({"CMUX_TUI_SOCKET": "/x"})["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("tasks claim N", context)
+        self.assertIn("cmux-gtk log add", context)
+        self.assertNotIn("Last entries", context)
+        with unittest.mock.patch.object(agent_hint, "recent_log", return_value="[abc] 21/12/2026 07:39\nwhere we stopped"):
+            context = agent_hint.output({"CMUX_TUI_SOCKET": "/x"})["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("where we stopped", context)
+
+    def test_log_entries_written_by_the_cli_and_the_window_are_merged_not_overwritten(self):
+        from cmux_gtk.store import merge_disk
+        entry = lambda i: {"id": i, "at": "2026-12-21T07:00:00-03:00", "text": i}  # noqa: E731
+        base = {"k": {"log": [entry("a")]}}
+        mine = {"k": {"log": [entry("a"), entry("b")]}}  # the window added b
+        disk = {"k": {"log": [entry("a"), entry("c")]}}  # `cmux-gtk log add` added c meanwhile
+        self.assertTrue(merge_disk(mine, base, disk))
+        self.assertEqual(sorted(e["id"] for e in mine["k"]["log"]), ["a", "b", "c"])
+
+    def test_the_tab_bar_icons_ship_with_the_package(self):
+        import cmux_gtk
+        names = ("cmux-terminal-new", "cmux-browser-new", "cmux-split-right", "cmux-split-down")
+        folder = os.path.join(os.path.dirname(cmux_gtk.__file__), "icons", "hicolor", "scalable", "actions")
+        for name in names:
+            path = os.path.join(folder, f"{name}-symbolic.svg")
+            self.assertTrue(os.path.isfile(path), path)
+            self.assertIn(f'"{name}-symbolic"', open(os.path.join(os.path.dirname(cmux_gtk.__file__), "panes.py")).read())
 
     def test_plain_click_leaves_one_selected_workspace(self):
         """A clicked card stayed selected after switching: the one-click MULTIPLE ListBox adds rows to the selection."""
@@ -458,6 +520,57 @@ class HelperTest(unittest.TestCase):
         self.assertNotIn("--first a", json.dumps(entries))
         feed.set_hook(False)
         self.assertCountEqual(json.load(open(path))["hooks"]["PermissionRequest"], [bash_only, theirs, prompt])
+
+    def test_the_server_starts_without_a_vte_version(self):
+        """Its shells must not run VTE's shell integration: with Ghostty's it printed "__ghostty_preexec_hook; }"."""
+        from cmux_gtk import app
+        launcher = unittest.mock.MagicMock()
+        with unittest.mock.patch.object(app, "reachable", return_value=False), \
+                unittest.mock.patch.object(app.Gio.SubprocessLauncher, "new", return_value=launcher), \
+                unittest.mock.patch.object(app.GLib, "timeout_add"), \
+                unittest.mock.patch.dict(os.environ, {"CMUX_TUI_BIN": "/bin/true", "VTE_VERSION": "8400"}):
+            app.start_server("s", "/nonexistent.sock", lambda: None)
+        launcher.unsetenv.assert_called_once_with("VTE_VERSION")
+        self.assertEqual(launcher.spawnv.call_args[0][0], ["/bin/true", "server", "start", "--session", "s"])
+
+    def test_claude_code_hears_about_the_tasks_board_only_in_a_cmux_terminal(self):
+        import json
+        import subprocess
+        import sys
+
+        from cmux_gtk import agent_hint, feed
+        script = os.path.join(os.path.dirname(os.path.abspath(feed.__file__)), "agent_hint.py")
+        run = lambda env: subprocess.run([sys.executable, script], input='{"source": "startup"}', capture_output=True,
+                                         text=True, env={"PATH": os.environ["PATH"], **env}, timeout=10)
+        inside = run({"CMUX_TUI_SOCKET": "/run/x/main.sock"})
+        context = json.loads(inside.stdout)["hookSpecificOutput"]
+        self.assertEqual((inside.returncode, context["hookEventName"]), (0, "SessionStart"))
+        self.assertIn("cmux-gtk tasks", context["additionalContext"])
+        outside = run({})
+        self.assertEqual((outside.returncode, outside.stdout), (0, ""))  # any other terminal: nothing at all
+        self.assertIsNone(agent_hint.output({}))
+
+        home = tempfile.mkdtemp(prefix="cmux-gtk-claude-")
+        self.addCleanup(shutil.rmtree, home, True)
+        path = os.path.join(home, "settings.json")
+        theirs = {"matcher": "*", "hooks": [{"type": "command", "command": "node ecc-session-start.js"}]}
+        with open(path, "w") as f:
+            json.dump({"model": "x", "hooks": {"SessionStart": [theirs]}}, f)
+        self.addCleanup(setattr, feed, "CLAUDE_SETTINGS", feed.CLAUDE_SETTINGS)
+        feed.CLAUDE_SETTINGS = path
+        feed.set_hint_hook(True)
+        feed.set_hint_hook(True)  # twice: still one entry
+        entries = json.load(open(path))["hooks"]["SessionStart"]
+        self.assertEqual((len(entries), entries[0]), (2, theirs))
+        self.assertTrue(feed.hint_hook_installed())
+        command = entries[1]["hooks"][0]["command"]
+        self.assertIn("|| true", command)  # never a failing hook, even once the app is gone
+        self.assertEqual(subprocess.run(command.replace("agent_hint.py", "gone.py"), shell=True).returncode, 0)
+        feed.set_hint_hook(False)
+        self.assertEqual(json.load(open(path)), {"model": "x", "hooks": {"SessionStart": [theirs]}})
+        os.unlink(path)
+        feed.set_hint_hook(False)  # no settings file and nothing to remove: none is created
+        self.assertFalse(os.path.exists(path))
 
     def test_a_desktop_notification_answers_a_plan_like_its_card(self):
         from cmux_gtk import feed
@@ -721,6 +834,35 @@ class HelperTest(unittest.TestCase):
             else:
                 os.environ["XDG_CONFIG_HOME"] = old
 
+    def test_builtin_themes_and_follow_system(self):
+        from cmux_gtk import theme
+        home = tempfile.mkdtemp(prefix="cmux-gtk-theme-")
+        self.addCleanup(shutil.rmtree, home, True)
+        os.makedirs(os.path.join(home, "ghostty"))
+        old_xdg, old_res = os.environ.get("XDG_CONFIG_HOME"), os.environ.pop("GHOSTTY_RESOURCES_DIR", None)
+        os.environ["XDG_CONFIG_HOME"] = home
+        try:
+            self.assertEqual(theme.theme_names()[:2], ["cmux Dark", "cmux Light"])  # there even with no themes installed
+            light, dark = theme.load(theme.FOLLOW, dark=False), theme.load(theme.FOLLOW, dark=True)
+            self.assertFalse(theme.is_dark(light))
+            self.assertTrue(theme.is_dark(dark))
+            self.assertEqual(light["palette"], theme.BUILTIN["cmux Light"]["palette"])
+            self.assertEqual(theme.load("cmux Light")["background"], "#fafafa")
+            self.assertTrue(theme.follows_system(theme.FOLLOW))
+            self.assertFalse(theme.follows_system("cmux Light"))
+            self.assertFalse(theme.follows_system(""))  # no Settings theme, no config theme
+            with open(os.path.join(home, "ghostty/config"), "w") as f:
+                f.write("theme = light:cmux Light,dark:cmux Dark\n")
+            self.assertTrue(theme.follows_system(""))  # the config's pair applies when Settings is empty
+            self.assertFalse(theme.follows_system("cmux Dark"))  # Settings wins
+        finally:
+            if old_res is not None:
+                os.environ["GHOSTTY_RESOURCES_DIR"] = old_res
+            if old_xdg is None:
+                os.environ.pop("XDG_CONFIG_HOME")
+            else:
+                os.environ["XDG_CONFIG_HOME"] = old_xdg
+
 
 class WorkspaceCardsTest(unittest.TestCase):
     """The CMUX board's cards: root folder, pinned tabs, sound-only notifications, the Waiting tag."""
@@ -916,6 +1058,51 @@ class TasksCliTest(unittest.TestCase):
             self.cli.main(list(argv))
         return out.call_args[0][0]
 
+    def call_log(self, *argv):
+        with unittest.mock.patch("builtins.print") as out:
+            self.cli.main(list(argv), "log")
+        return out.call_args[0][0]
+
+    def test_the_log_keeps_session_summaries_newest_first_and_can_delete_them(self):
+        self.assertEqual(self.call_log("list"), "(the log is empty)")
+        first = self.call_log("add", "first session")
+        second = self.call_log("add", "second\nsession")
+        listed = json.loads(self.call_log("list", "--json"))
+        self.assertEqual([e["text"] for e in listed], ["second\nsession", "first session"])
+        self.assertEqual([e["id"] for e in json.loads(self.call_log("list", "--last", "1", "--json"))], [second])
+        with self.assertRaises(SystemExit):  # an empty entry is refused
+            self.call_log("add", "   ")
+        self.assertEqual(self.call_log("delete", first), "ok")
+        with self.assertRaises(SystemExit):
+            self.call_log("delete", first)
+        self.assertEqual([e["text"] for e in json.loads(self.call_log("list", "--json"))], ["second\nsession"])
+        self.assertEqual(self.call("list"), "(no tasks)")  # the board is untouched
+
+    def test_a_claim_marks_a_task_in_progress_and_a_live_terminal_cannot_be_taken_over(self):
+        ident = self.call("add", "build it")
+        self.assertEqual(self.call("claim", "1", "--agent", "claude"), "ok")
+        card = json.loads(self.call("list", "--json"))[0]
+        self.assertEqual((card["column"], card["claim"]["terminal"], card["claim"]["agent"]), ("doing", "term_mine", "claude"))
+        self.assertIn("claimed: claude", self.call("list"))
+        # another terminal that is open may not take it, unless forced
+        with unittest.mock.patch.dict(os.environ, {"CMUX_TUI_TERMINAL_ID": "term_other"}):
+            with unittest.mock.patch.object(self.cli, "terminal_ids", return_value={"term_mine", "term_other"}):
+                with self.assertRaises(SystemExit) as raised:
+                    self.call("claim", ident, "-w", "CMUX")
+                self.assertIn("already taken", str(raised.exception))
+                self.assertEqual(self.call("claim", ident, "-w", "CMUX", "--force"), "ok")
+        self.assertEqual(json.loads(self.call("list", "--json"))[0]["claim"]["terminal"], "term_other")
+        # term_other is not open any more (only term_mine is): its claim is free to take; Done drops the claim
+        self.assertEqual(self.call("claim", ident), "ok")
+        self.call("move", ident, "done")
+        self.assertNotIn("claim", json.loads(self.call("list", "--json"))[0])
+        with self.assertRaises(SystemExit):  # a finished task cannot be claimed
+            self.call("claim", ident)
+        self.call("move", ident, "doing")
+        self.call("claim", ident)
+        self.assertEqual(self.call("release", ident), "ok")
+        self.assertNotIn("claim", json.loads(self.call("list", "--json"))[0])
+
     def test_an_agent_adds_updates_moves_and_lists_cards_of_its_own_workspace(self):
         ident = self.call("add", "fix detached", "--tags", "bug", "--priority", "high", "--description", "why")
         self.call("add", "elsewhere", "-w", "Other")
@@ -942,12 +1129,14 @@ class TasksCliTest(unittest.TestCase):
         with self.assertRaises(SystemExit) as raised:  # "#9" can only be a number, and there is no card #9
             self.call("move", "#9", "done")
         self.assertIn("no task", str(raised.exception))
-        # a plain selector is an id prefix first: a card whose id starts with "2" wins over card #2
+        # a digit-only selector is the card number, even when some id starts with that digit; the id still works whole or as a longer prefix
         state = self.store.state_file("main")
         state["workspaces"]["k-cmux"]["kanban"][0]["id"] = "2abc"
+        state["workspaces"]["k-cmux"]["kanban"][1]["id"] = "2def"
         state.save()
-        self.call("move", "2", "done")
-        self.assertEqual({c["id"]: c["column"] for c in json.loads(self.call("list", "--json"))}, {"2abc": "done", second: "doing"})
+        self.call("move", "2", "done")  # card #2 (id 2def), not "several ids start with 2"
+        self.call("update", "2ab", "--title", "by prefix")
+        self.assertEqual({c["id"]: c["column"] for c in json.loads(self.call("list", "--json"))}, {"2abc": "todo", "2def": "done"})
 
     def test_an_agent_answers_a_waiting_card(self):
         ident = self.call("add", "wait for QA", "--tags", "waiting,bug", "--column", "doing")
@@ -2220,6 +2409,35 @@ class EndProcessesTest(unittest.TestCase):
             Window.sweep(win, ["term_x"])
             self.assertEqual(toasts, ["1 process would not stop: check them with a task manager"])
 
+    def test_quit_and_end_everything_closes_each_terminal_before_stopping_the_server(self):
+        """server stop alone leaves the terminals running: each is closed first, then the server stops, leftovers end, cmux quits."""
+        from types import SimpleNamespace
+
+        from cmux_gtk.window import Window
+        order, replies = [], []
+        win = SimpleNamespace(path="/run/x/main.sock", app=SimpleNamespace(quit=lambda: order.append("quit")))
+        win.ctl = SimpleNamespace(request=lambda op, cb=None, **p: (order.append((op, p["terminal"])), replies.append(cb)))
+
+        class Now:
+            def __init__(self, target, daemon=None):
+                self.target = target
+
+            def start(self):
+                self.target()
+        with unittest.mock.patch("cmux_gtk.window.threading.Thread", Now), \
+                unittest.mock.patch("cmux_gtk.window.GLib.idle_add", lambda f, *a: f(*a)), \
+                unittest.mock.patch("cmux_gtk.app.server_exe", return_value="/bin/cmux-tui"), \
+                unittest.mock.patch("cmux_gtk.window.subprocess.run", side_effect=lambda argv, **k: order.append(argv)), \
+                unittest.mock.patch("cmux_gtk.window.procs.listing", return_value={9: ("term_a", "node", 1)}) as listing, \
+                unittest.mock.patch("cmux_gtk.window.procs.end", side_effect=lambda found: order.append("sweep")):
+            Window.end_everything(win, ["term_a", "term_b"])
+            replies[0]({"ok": True})
+            self.assertNotIn("quit", order)  # waits for the last close
+            replies[1]({"ok": False})  # a refused close does not block quitting
+            listing.assert_called_with(["term_a", "term_b"])
+        self.assertEqual(order, [("terminal.close", "term_a"), ("terminal.close", "term_b"),
+                                 ["/bin/cmux-tui", "server", "stop", "--socket", "/run/x/main.sock"], "sweep", "quit"])
+
     def test_sweeping_nothing_starts_no_thread(self):
         from types import SimpleNamespace
 
@@ -2266,7 +2484,7 @@ class SharedDockTest(unittest.TestCase):
         from cmux_gtk.window import Window
         w = SimpleNamespace(close=lambda: None)
         win = SimpleNamespace(surfaces={1: w}, main=SimpleNamespace(reset=lambda: None), dock=SimpleNamespace(reset=lambda: None),
-                              focus_target=1, dock_focused=2, reordering=True, titles={}, agents={}, closed=True)
+                              focus_target=1, dock_focused=2, reordering=True, titles={}, agents={}, agent_since={}, stuck_warned=set(), closed=True)
         Window.on_lost(win)
         self.assertFalse(win.reordering)
 

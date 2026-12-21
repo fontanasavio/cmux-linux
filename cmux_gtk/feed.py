@@ -16,6 +16,7 @@ from gi.repository import Adw, Gio, GLib, Gtk, Pango
 
 from .conn import tabs_of
 from .feed_hook import WAIT_SECONDS, feed_socket
+from .notifications import ago
 
 MARKER = "#cmux-gtk-feed"
 CLAUDE_SETTINGS = os.path.expanduser("~/.claude/settings.json")
@@ -262,6 +263,42 @@ def set_hook(enabled):
     write_json(CLAUDE_SETTINGS, data)
 
 
+HINT_MARKER = "#cmux-gtk-hint"
+
+
+def hint_hook_installed():
+    data = read_claude_settings() or {}
+    return HINT_MARKER in json.dumps((data.get("hooks") or {}).get("SessionStart") or [])
+
+
+def set_hint_hook(enabled):
+    """Add or remove the SessionStart hook that tells Claude Code about this app (agent_hint.py), keeping every other
+    hook; the file is written only when that changes something."""
+    data = read_claude_settings()
+    if data is None:
+        raise ValueError(f"{CLAUDE_SETTINGS} is not valid JSON; edit it first")
+    before = json.dumps(data, sort_keys=True)
+    hooks = data.setdefault("hooks", {})
+    entries = [e for e in hooks.get("SessionStart") or [] if HINT_MARKER not in json.dumps(e)]
+    if enabled:
+        script = shlex.quote(os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent_hint.py"))
+        # silent and successful even once the app is gone, so an uninstall never leaves Claude a failing hook
+        entries.append({"hooks": [{"type": "command", "command": f"python3 {script} 2>/dev/null || true {HINT_MARKER}",
+                                   "timeout": 10}]})
+    if entries:
+        hooks["SessionStart"] = entries
+    else:
+        hooks.pop("SessionStart", None)
+    if not hooks:
+        data.pop("hooks")
+    if json.dumps(data, sort_keys=True) == before:
+        return
+    backup = CLAUDE_SETTINGS + ".cmux-gtk.bak"
+    if os.path.exists(CLAUDE_SETTINGS) and not os.path.exists(backup):
+        shutil.copy2(CLAUDE_SETTINGS, backup)
+    write_json(CLAUDE_SETTINGS, data)
+
+
 class FeedPanel(Gtk.Box):
     def __init__(self, win):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_top=8, margin_start=8, margin_end=8)
@@ -303,8 +340,10 @@ class FeedPanel(Gtk.Box):
                                     ("working", "content-loading-symbolic", "Working")):
             for ws, tab in groups[status]:
                 note = next((n["body"] or n["title"] for n in win.notifications.items if n["surface"] == tab["surface"]), "")
-                row = Adw.ActionRow(title=win.tab_title(tab), activatable=True, use_markup=False,
-                                    subtitle=" · ".join(filter(None, [label, win.workspace_title(ws), note])), subtitle_lines=2)
+                age = win.agent_age(tab)
+                row = Adw.ActionRow(title=win.tab_title(tab), activatable=True, use_markup=False, subtitle_lines=2,
+                                    subtitle=" · ".join(filter(None, [f"{label} · {ago(age)}" if age is not None else label,
+                                                                      win.workspace_title(ws), note])))
                 row.add_prefix(Gtk.Image(icon_name=icon))
                 row.surface = tab["surface"]
                 self.list.append(row)
