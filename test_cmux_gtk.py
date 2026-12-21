@@ -990,7 +990,7 @@ class WorkspaceCardsTest(unittest.TestCase):
     def test_header_buttons_leave_the_keyboard_in_the_terminal(self):
         """The Tasks button kept the focus after a click, so the next Space typed for the terminal closed the board."""
         from cmux_gtk.window import icon_button
-        self.assertFalse(icon_button("checkbox-checked-symbolic", "Tasks", "win.show-tasks").get_focus_on_click())
+        self.assertFalse(icon_button("cmux-checkbox-checked-symbolic", "Tasks", "win.show-tasks").get_focus_on_click())
 
     def test_g2_corners(self):
         """Superellipse corners: zero curvature where they meet the edges, the same 45-degree inset as a CSS radius."""

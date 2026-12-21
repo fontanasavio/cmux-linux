@@ -25,7 +25,7 @@ class FilesPanel(Gtk.Box):
         self.win, self.root = win, None
         header = Gtk.Box(spacing=6)
         self.root_label = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.START, css_classes=["dim-label", "caption"])
-        reload = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Reload", css_classes=["flat", "circular"])
+        reload = Gtk.Button(icon_name="cmux-view-refresh-symbolic", tooltip_text="Reload", css_classes=["flat", "circular"])
         reload.connect("clicked", lambda _b: self.start(self.root, force=True))
         header.append(self.root_label)
         header.append(reload)
@@ -72,7 +72,7 @@ class FilesPanel(Gtk.Box):
         expander.set_list_row(row)
         info = row.get_item()
         icon, label = expander.get_child().get_first_child(), expander.get_child().get_last_child()
-        icon.set_from_gicon(info.get_symbolic_icon() or Gio.ThemedIcon.new("text-x-generic-symbolic"))
+        icon.set_from_gicon(info.get_symbolic_icon() or Gio.ThemedIcon.new("cmux-text-x-generic-symbolic"))
         label.set_label(info.get_display_name())
 
     def activate(self, position):

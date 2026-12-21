@@ -389,7 +389,7 @@ class KanbanPanel(Gtk.Box):
         collapsed = wide and col in self.collapsed
         if wide:  # a list section folds away; its header is the button
             title = Gtk.Box(spacing=4, hexpand=True)
-            title.append(Gtk.Image(icon_name="pan-end-symbolic" if collapsed else "pan-down-symbolic"))
+            title.append(Gtk.Image(icon_name="cmux-pan-end-symbolic" if collapsed else "cmux-pan-down-symbolic"))
             title.append(Gtk.Label(label=label, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END, css_classes=["heading"]))
             fold = Gtk.Button(child=title, hexpand=True, css_classes=["flat", "kanban-fold"],
                               tooltip_text=f"{'Expand' if collapsed else 'Collapse'} {label}")
@@ -399,7 +399,7 @@ class KanbanPanel(Gtk.Box):
         else:
             head.append(Gtk.Label(label=label, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END, css_classes=["heading"]))
         head.append(counter)
-        add_button = Gtk.Button(icon_name="list-add-symbolic", tooltip_text=f"New Task in {label}", css_classes=["flat", "circular"])
+        add_button = Gtk.Button(icon_name="cmux-list-add-symbolic", tooltip_text=f"New Task in {label}", css_classes=["flat", "circular"])
         add_button.update_property([Gtk.AccessibleProperty.LABEL], [f"New task in {label}"])
         add_button.connect("clicked", lambda b, col=col: self.win.prompt(
             b, "", "New task", lambda text, col=col: add(self.info(), text, col) and self.changed()))
@@ -481,10 +481,10 @@ class KanbanPanel(Gtk.Box):
                 answer.append(button)
             text.append(answer)
         card.append(text)
-        eye = Gtk.MenuButton(icon_name="view-reveal-symbolic", tooltip_text="Show Task", valign=Gtk.Align.START, css_classes=["flat"])
+        eye = Gtk.MenuButton(icon_name="cmux-view-reveal-symbolic", tooltip_text="Show Task", valign=Gtk.Align.START, css_classes=["flat"])
         eye.update_property([Gtk.AccessibleProperty.LABEL], [f"Show details of {task['title']}"])
         eye.set_create_popup_func(lambda button: button.set_popover(self.details(task)))
-        menu = Gtk.MenuButton(icon_name="view-more-symbolic", tooltip_text="Task Actions", valign=Gtk.Align.START, css_classes=["flat"])
+        menu = Gtk.MenuButton(icon_name="cmux-view-more-symbolic", tooltip_text="Task Actions", valign=Gtk.Align.START, css_classes=["flat"])
         menu.update_property([Gtk.AccessibleProperty.LABEL], [f"Actions for {task['title']}"])
         entries = [("Edit…", lambda: self.win.prompt(card, task["title"], "Task", lambda text: edit(info(), ident, text) and self.changed())),
                    ("Description…", lambda: self.describe(task))]
@@ -545,7 +545,7 @@ class KanbanPanel(Gtk.Box):
         head = Gtk.Box(spacing=6)
         head.append(Gtk.Label(label=f"#{task['number']}  {task['title']}", xalign=0, hexpand=True, wrap=True,
                               wrap_mode=Pango.WrapMode.WORD_CHAR, css_classes=["title-4"]))  # not .heading: a Done column colors that
-        close = Gtk.Button(icon_name="window-close-symbolic", tooltip_text="Close", valign=Gtk.Align.START, css_classes=["flat", "circular"])
+        close = Gtk.Button(icon_name="cmux-window-close-symbolic", tooltip_text="Close", valign=Gtk.Align.START, css_classes=["flat", "circular"])
         close.connect("clicked", lambda _b: popover.popdown())
         head.append(close)
         box.append(head)

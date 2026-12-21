@@ -382,20 +382,20 @@ class Browser(Gtk.Box):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, hexpand=True, vexpand=True, css_classes=["cmux-browser"])
         self.win, self.surface, self.key, self.pane, self.view, self.scale = win, surface, key, None, None, 1.0
         bar = self.bar = Gtk.Box(spacing=2, css_classes=["browser-bar"], visible=key not in win.state.get("chromeless", []))
-        self.back = self.tool(bar, "go-previous-symbolic", "Back", lambda: self.view.go_back())
-        self.forward = self.tool(bar, "go-next-symbolic", "Forward", lambda: self.view.go_forward())
-        self.tool(bar, "view-refresh-symbolic", "Reload", self.reload)
+        self.back = self.tool(bar, "cmux-go-previous-symbolic", "Back", lambda: self.view.go_back())
+        self.forward = self.tool(bar, "cmux-go-next-symbolic", "Forward", lambda: self.view.go_forward())
+        self.tool(bar, "cmux-view-refresh-symbolic", "Reload", self.reload)
         self.entry = Gtk.Entry(hexpand=True, input_purpose=Gtk.InputPurpose.URL, placeholder_text="Search or enter address")
         self.entry.connect("activate", lambda e: self.load(e.get_text()))
         bar.append(self.entry)
-        self.phone = Gtk.ToggleButton(icon_name="phone-symbolic", tooltip_text="Phone Mode (mobile page layout)", css_classes=["flat"])
+        self.phone = Gtk.ToggleButton(icon_name="cmux-phone-symbolic", tooltip_text="Phone Mode (mobile page layout)", css_classes=["flat"])
         self.phone.connect("toggled", lambda b: self.set_phone(b.get_active()))
         bar.append(self.phone)
-        self.tool(bar, "applications-engineering-symbolic", "Developer Tools", self.devtools)
+        self.tool(bar, "cmux-applications-engineering-symbolic", "Developer Tools", self.devtools)
         self.append(bar)
         if WebKit is None:
             bar.set_sensitive(False)
-            self.append(Adw.StatusPage(icon_name="web-browser-symbolic", title="The browser needs WebKitGTK", vexpand=True,
+            self.append(Adw.StatusPage(icon_name="cmux-web-browser-symbolic", title="The browser needs WebKitGTK", vexpand=True,
                                        description="Install it, then reopen this tab:\nsudo apt install gir1.2-webkit-6.0"))
             return
         settings = WebKit.Settings(enable_developer_extras=True, enable_back_forward_navigation_gestures=True)

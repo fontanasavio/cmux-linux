@@ -48,15 +48,15 @@ class TabButton(Gtk.Box):
         super().__init__(spacing=6, css_classes=["cmux-tab"], accessible_role=Gtk.AccessibleRole.TAB)
         self.win, self.surface, self.pane_id, self.index = win, surface, None, 0
         self.icon = Gtk.Stack()
-        self.icon.add_named(Gtk.Image(icon_name="utilities-terminal-symbolic"), "pty")
-        self.icon.add_named(Gtk.Image(icon_name="web-browser-symbolic"), "browser")
+        self.icon.add_named(Gtk.Image(icon_name="cmux-utilities-terminal-symbolic"), "pty")
+        self.icon.add_named(Gtk.Image(icon_name="cmux-web-browser-symbolic"), "browser")
         self.icon.add_named(Adw.Spinner(width_request=14, height_request=14), "working")
-        self.icon.add_named(Gtk.Image(icon_name="dialog-warning-symbolic", css_classes=["agent-blocked"]), "blocked")
+        self.icon.add_named(Gtk.Image(icon_name="cmux-dialog-warning-symbolic", css_classes=["agent-blocked"]), "blocked")
         self.label = Gtk.Label(ellipsize=Pango.EllipsizeMode.END, max_width_chars=24, single_line_mode=True)
         self.dot = Gtk.Label(label="●", css_classes=["unread-dot"], tooltip_text="Unread notification", visible=False)
-        self.close = Gtk.Button(icon_name="window-close-symbolic", css_classes=["flat", "circular", "tab-close"], tooltip_text="Close Tab")
+        self.close = Gtk.Button(icon_name="cmux-window-close-symbolic", css_classes=["flat", "circular", "tab-close"], tooltip_text="Close Tab")
         self.close.connect("clicked", lambda _b: win.close_surface(surface))
-        self.pin = Gtk.Image(icon_name="view-pin-symbolic", tooltip_text="Pinned: not closed by Close Tab", visible=False,
+        self.pin = Gtk.Image(icon_name="cmux-view-pin-symbolic", tooltip_text="Pinned: not closed by Close Tab", visible=False,
                              css_classes=["dim-label"])
         for widget in (self.icon, self.label, self.dot, self.pin, self.close):
             self.append(widget)
@@ -111,7 +111,7 @@ class PaneView(Gtk.Box):
             bar.append(button)
         drop_target(bar, lambda value, _x, _y: win.drop_tab(value, pane_id, self.tab_count))
         self.stack = Gtk.Stack(hexpand=True, vexpand=True, css_classes=["pane-content"])
-        self.stack.add_named(Adw.StatusPage(icon_name="utilities-terminal-symbolic", title="Empty pane"), "empty")
+        self.stack.add_named(Adw.StatusPage(icon_name="cmux-utilities-terminal-symbolic", title="Empty pane"), "empty")
         self.append(bar)
         self.append(self.stack)
 

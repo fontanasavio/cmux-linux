@@ -72,7 +72,7 @@ class NotificationsPopover(Gtk.Popover):
         self.win = win
         self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list-separate"])
         self.list.connect("row-activated", lambda _l, row: self.open(row.nid))
-        self.empty = Adw.StatusPage(icon_name="preferences-system-notifications-symbolic", title="No notifications",
+        self.empty = Adw.StatusPage(icon_name="cmux-preferences-system-notifications-symbolic", title="No notifications",
                                     css_classes=["compact"])
         actions = Gtk.Box(spacing=6, halign=Gtk.Align.END)
         for label, fn in (("Mark All Read", win.act_mark_all_read), ("Clear All", win.act_clear_notifications)):
