@@ -8,6 +8,7 @@ from gi.repository.GLib import markup_escape_text as esc
 from . import theme
 from .conn import tabs_of, unread, ws_key
 from .g2 import G2Bin, rgba
+from .notifications import ago
 from .panes import drag_source, drop_target, parse_payload, payload
 
 COLORS = {"Red": "#e5484d", "Orange": "#f76b15", "Yellow": "#ffc53d", "Green": "#30a46c", "Teal": "#12a594",
@@ -139,9 +140,14 @@ class WorkspaceRow(Gtk.ListBoxRow):
         (self.add_css_class if group and not header else self.remove_css_class)("grouped")
         (self.add_css_class if header else self.remove_css_class)("group-header")
         self.set_visible(header or not (group and group.get("collapsed")))
-        states = {win.agent_status(t) for t in tabs}
+        statuses = {id(t): win.agent_status(t) for t in tabs}
+        states = set(statuses.values())
         self.spinner.set_visible("working" in states)
-        show(self.state, "Needs input" if "blocked" in states else "Done" if "done" in states else "")
+        shown = "blocked" if "blocked" in states else "done" if "done" in states else "working" if "working" in states else None
+        ages = [win.agent_age(t) for t in tabs if shown and statuses[id(t)] == shown]
+        age = max((a for a in ages if a is not None), default=None)  # the longest wait is the one to see
+        label = {"blocked": "Needs input", "done": "Done", "working": "Working"}.get(shown, "")
+        show(self.state, label and (f"{label} · {ago(age)}" if age is not None else label))
         for css in ("blocked", "done"):
             (self.state.add_css_class if css in states else self.state.remove_css_class)(css)
         show(self.notice, settings["sidebar_notification_text"] and win.notifications.latest_text(ws_key(ws)))

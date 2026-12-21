@@ -73,6 +73,12 @@ class SettingsDialog(Adw.PreferencesDialog):
         notes = Adw.PreferencesGroup(title="Notifications")
         notes.add(self.switch("desktop_notifications", "Desktop pop-ups while cmux is in the background (off with sound on: sound only)"))
         notes.add(self.switch("notification_sound", "Play a sound for notifications and agent requests you are not looking at"))
+        stuck = Adw.SpinRow.new_with_range(0, 600, 5)
+        stuck.set_title("Warn when an agent has been working for (minutes)")
+        stuck.set_subtitle("Once per run; 0 never warns")
+        stuck.set_value(self.settings["agent_stuck_minutes"])
+        stuck.connect("notify::value", lambda row, _p: self.set("agent_stuck_minutes", int(row.get_value())))
+        notes.add(stuck)
         feed_row = Adw.SwitchRow(title="Answer Claude Code permission requests in the Feed",
                                  subtitle="Adds a PermissionRequest hook to ~/.claude/settings.json (a backup is kept). "
                                           "Other PermissionRequest hooks still run; without an answer here, Claude asks as usual.",

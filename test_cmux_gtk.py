@@ -2375,7 +2375,7 @@ class SharedDockTest(unittest.TestCase):
         from cmux_gtk.window import Window
         w = SimpleNamespace(close=lambda: None)
         win = SimpleNamespace(surfaces={1: w}, main=SimpleNamespace(reset=lambda: None), dock=SimpleNamespace(reset=lambda: None),
-                              focus_target=1, dock_focused=2, reordering=True, titles={}, agents={}, closed=True)
+                              focus_target=1, dock_focused=2, reordering=True, titles={}, agents={}, agent_since={}, stuck_warned=set(), closed=True)
         Window.on_lost(win)
         self.assertFalse(win.reordering)
 

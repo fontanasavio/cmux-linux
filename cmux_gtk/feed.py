@@ -16,6 +16,7 @@ from gi.repository import Adw, Gio, GLib, Gtk, Pango
 
 from .conn import tabs_of
 from .feed_hook import WAIT_SECONDS, feed_socket
+from .notifications import ago
 
 MARKER = "#cmux-gtk-feed"
 CLAUDE_SETTINGS = os.path.expanduser("~/.claude/settings.json")
@@ -339,8 +340,10 @@ class FeedPanel(Gtk.Box):
                                     ("working", "content-loading-symbolic", "Working")):
             for ws, tab in groups[status]:
                 note = next((n["body"] or n["title"] for n in win.notifications.items if n["surface"] == tab["surface"]), "")
-                row = Adw.ActionRow(title=win.tab_title(tab), activatable=True, use_markup=False,
-                                    subtitle=" · ".join(filter(None, [label, win.workspace_title(ws), note])), subtitle_lines=2)
+                age = win.agent_age(tab)
+                row = Adw.ActionRow(title=win.tab_title(tab), activatable=True, use_markup=False, subtitle_lines=2,
+                                    subtitle=" · ".join(filter(None, [f"{label} · {ago(age)}" if age is not None else label,
+                                                                      win.workspace_title(ws), note])))
                 row.add_prefix(Gtk.Image(icon_name=icon))
                 row.surface = tab["surface"]
                 self.list.append(row)
