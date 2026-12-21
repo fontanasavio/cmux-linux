@@ -9,6 +9,8 @@ import json
 import os
 import re
 
+TAIL_BYTES = 8 * 1024 * 1024  # a transcript can pass 70 MB; the last answer is at its end, and this runs on the UI thread
+
 FENCE = re.compile(r"^([ \t]*)(`{3,}|~{3,})[ \t]*([\w+#.-]*)[^\n]*\n(.*?)\n?[ \t]*\2[ \t]*$", re.M | re.S)
 
 
@@ -42,24 +44,29 @@ def last_answer(path):
     """The text the assistant wrote since the person's last message, in order (tool calls and thinking left out)."""
     texts = []
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    continue
-                message = row.get("message") if isinstance(row, dict) else None
-                if not isinstance(message, dict) or row.get("isSidechain"):
-                    continue
-                content = message.get("content")
-                if row.get("type") == "assistant" and isinstance(content, list):
-                    texts += [b["text"] for b in content if isinstance(b, dict) and b.get("type") == "text" and b.get("text", "").strip()]
-                elif row.get("type") == "user":
-                    answers = isinstance(content, list) and content and all(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
-                    if not answers and not row.get("isMeta"):
-                        texts = []  # a new message from the person starts a new answer
+        with open(path, "rb") as f:
+            start = max(0, f.seek(0, os.SEEK_END) - TAIL_BYTES)
+            f.seek(start)
+            data = f.read()
     except OSError:
         return ""
+    if start:  # the first line is cut in half
+        data = data.split(b"\n", 1)[-1]
+    for line in data.decode("utf-8", "replace").splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        message = row.get("message") if isinstance(row, dict) else None
+        if not isinstance(message, dict) or row.get("isSidechain"):
+            continue
+        content = message.get("content")
+        if row.get("type") == "assistant" and isinstance(content, list):
+            texts += [b["text"] for b in content if isinstance(b, dict) and b.get("type") == "text" and b.get("text", "").strip()]
+        elif row.get("type") == "user":
+            answers = isinstance(content, list) and content and all(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
+            if not answers and not row.get("isMeta"):
+                texts = []  # a new message from the person starts a new answer
     return "\n\n".join(texts)
 
 

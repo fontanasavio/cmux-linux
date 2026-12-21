@@ -370,6 +370,54 @@ class HelperTest(unittest.TestCase):
             with self.assertRaises(CliError):
                 parse_args(bad)
 
+    def test_code_blocks_come_from_the_last_answer_of_the_transcript(self):
+        from cmux_gtk import codeblocks
+        text = "Run:\n\n```bash\nls -la\n```\n\nthen\n\n  ```sql\n  SELECT 1;\n  ```\n"
+        self.assertEqual(codeblocks.blocks(text), [("bash", "ls -la"), ("sql", "SELECT 1;")])
+        self.assertEqual(codeblocks.blocks("no code here"), [])
+
+        def line(kind, content, **extra):
+            return json.dumps({"type": kind, "message": {"content": content}, **extra})
+        path = os.path.join(tempfile.mkdtemp(prefix="cmux-gtk-transcript-"), "s.jsonl")
+        self.addCleanup(shutil.rmtree, os.path.dirname(path), ignore_errors=True)
+        rows = [line("assistant", [{"type": "text", "text": "old answer"}]),
+                line("user", "next question"),
+                line("assistant", [{"type": "text", "text": "part one"}, {"type": "tool_use", "name": "Bash"}]),
+                line("user", [{"type": "tool_result", "content": "ok"}]),
+                line("assistant", [{"type": "text", "text": "side"}], isSidechain=True),
+                line("assistant", [{"type": "text", "text": "part two"}]), "not json"]
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(rows) + "\n")
+        self.assertEqual(codeblocks.last_answer(path), "part one\n\npart two")
+        self.assertEqual(codeblocks.last_answer(path + ".missing"), "")
+        # a transcript far bigger than the tail is read from its end, and its first, cut line is dropped
+        with unittest.mock.patch.object(codeblocks, "TAIL_BYTES", 400):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(line("assistant", [{"type": "text", "text": "x" * 5000}]) + "\n")
+                f.write(line("assistant", [{"type": "text", "text": "the end"}]) + "\n")
+            self.assertEqual(codeblocks.last_answer(path), "the end")
+
+    def test_the_session_hint_tells_the_agent_about_claims_and_the_log_only_inside_cmux(self):
+        from cmux_gtk import agent_hint
+        self.assertIsNone(agent_hint.output({}))
+        with unittest.mock.patch.object(agent_hint, "recent_log", return_value=""):
+            context = agent_hint.output({"CMUX_TUI_SOCKET": "/x"})["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("tasks claim N", context)
+        self.assertIn("cmux-gtk log add", context)
+        self.assertNotIn("Last entries", context)
+        with unittest.mock.patch.object(agent_hint, "recent_log", return_value="[abc] 21/12/2026 07:39\nwhere we stopped"):
+            context = agent_hint.output({"CMUX_TUI_SOCKET": "/x"})["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("where we stopped", context)
+
+    def test_log_entries_written_by_the_cli_and_the_window_are_merged_not_overwritten(self):
+        from cmux_gtk.store import merge_disk
+        entry = lambda i: {"id": i, "at": "2026-12-21T07:00:00-03:00", "text": i}  # noqa: E731
+        base = {"k": {"log": [entry("a")]}}
+        mine = {"k": {"log": [entry("a"), entry("b")]}}  # the window added b
+        disk = {"k": {"log": [entry("a"), entry("c")]}}  # `cmux-gtk log add` added c meanwhile
+        self.assertTrue(merge_disk(mine, base, disk))
+        self.assertEqual(sorted(e["id"] for e in mine["k"]["log"]), ["a", "b", "c"])
+
     def test_the_tab_bar_icons_ship_with_the_package(self):
         import cmux_gtk
         names = ("cmux-terminal-new", "cmux-browser-new", "cmux-split-right", "cmux-split-down")
@@ -1009,6 +1057,51 @@ class TasksCliTest(unittest.TestCase):
         with unittest.mock.patch("builtins.print") as out:
             self.cli.main(list(argv))
         return out.call_args[0][0]
+
+    def call_log(self, *argv):
+        with unittest.mock.patch("builtins.print") as out:
+            self.cli.main(list(argv), "log")
+        return out.call_args[0][0]
+
+    def test_the_log_keeps_session_summaries_newest_first_and_can_delete_them(self):
+        self.assertEqual(self.call_log("list"), "(the log is empty)")
+        first = self.call_log("add", "first session")
+        second = self.call_log("add", "second\nsession")
+        listed = json.loads(self.call_log("list", "--json"))
+        self.assertEqual([e["text"] for e in listed], ["second\nsession", "first session"])
+        self.assertEqual([e["id"] for e in json.loads(self.call_log("list", "--last", "1", "--json"))], [second])
+        with self.assertRaises(SystemExit):  # an empty entry is refused
+            self.call_log("add", "   ")
+        self.assertEqual(self.call_log("delete", first), "ok")
+        with self.assertRaises(SystemExit):
+            self.call_log("delete", first)
+        self.assertEqual([e["text"] for e in json.loads(self.call_log("list", "--json"))], ["second\nsession"])
+        self.assertEqual(self.call("list"), "(no tasks)")  # the board is untouched
+
+    def test_a_claim_marks_a_task_in_progress_and_a_live_terminal_cannot_be_taken_over(self):
+        ident = self.call("add", "build it")
+        self.assertEqual(self.call("claim", "1", "--agent", "claude"), "ok")
+        card = json.loads(self.call("list", "--json"))[0]
+        self.assertEqual((card["column"], card["claim"]["terminal"], card["claim"]["agent"]), ("doing", "term_mine", "claude"))
+        self.assertIn("claimed: claude", self.call("list"))
+        # another terminal that is open may not take it, unless forced
+        with unittest.mock.patch.dict(os.environ, {"CMUX_TUI_TERMINAL_ID": "term_other"}):
+            with unittest.mock.patch.object(self.cli, "terminal_ids", return_value={"term_mine", "term_other"}):
+                with self.assertRaises(SystemExit) as raised:
+                    self.call("claim", ident, "-w", "CMUX")
+                self.assertIn("already taken", str(raised.exception))
+                self.assertEqual(self.call("claim", ident, "-w", "CMUX", "--force"), "ok")
+        self.assertEqual(json.loads(self.call("list", "--json"))[0]["claim"]["terminal"], "term_other")
+        # term_other is not open any more (only term_mine is): its claim is free to take; Done drops the claim
+        self.assertEqual(self.call("claim", ident), "ok")
+        self.call("move", ident, "done")
+        self.assertNotIn("claim", json.loads(self.call("list", "--json"))[0])
+        with self.assertRaises(SystemExit):  # a finished task cannot be claimed
+            self.call("claim", ident)
+        self.call("move", ident, "doing")
+        self.call("claim", ident)
+        self.assertEqual(self.call("release", ident), "ok")
+        self.assertNotIn("claim", json.loads(self.call("list", "--json"))[0])
 
     def test_an_agent_adds_updates_moves_and_lists_cards_of_its_own_workspace(self):
         ident = self.call("add", "fix detached", "--tags", "bug", "--priority", "high", "--description", "why")
