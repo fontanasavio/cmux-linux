@@ -723,6 +723,7 @@ class Window(Adw.ApplicationWindow):
         page = self.right_stack.get_page(self.feed_panel)
         page.set_title(f"Feed {pending}" if pending else "Feed")
         page.set_needs_attention(bool(pending))
+        self.queue_render()  # panes and tabs waiting for an answer light up (or clear)
         if self.right_mode() == "feed":
             self.feed_panel.refresh()
 
@@ -811,6 +812,13 @@ class Window(Adw.ApplicationWindow):
         if state == "idle" and unread(tab):
             return "done"
         return state if state in ("working", "blocked") else None
+
+    def needs_input(self, tab):
+        """True when the agent in this tab waits for the person: it is blocked, or the Feed holds its permission request."""
+        if self.agents.get(tab["surface"]) == "blocked":
+            return True
+        feed, terminal = self.app.feed, tab.get("terminal_id")
+        return bool(feed and terminal and any(i["request"].get("terminal_id") == terminal for i in feed.requests.values()))
 
     def workspace_info(self, key):
         return self.state["workspaces"].setdefault(key, {})

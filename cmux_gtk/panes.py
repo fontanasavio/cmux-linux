@@ -73,8 +73,9 @@ class TabButton(Gtk.Box):
         self.set_tooltip_text(title)
         self.update_property([Gtk.AccessibleProperty.LABEL], [title])
         self.update_state([Gtk.AccessibleState.SELECTED], [int(current)])  # GTK stores this state as an int
-        state = self.win.agent_status(tab)
+        state = "blocked" if self.win.needs_input(tab) else self.win.agent_status(tab)
         self.icon.set_visible_child_name(state if state in ("working", "blocked") else "browser" if tab["kind"] == "browser" else "pty")
+        (self.add_css_class if state == "blocked" else self.remove_css_class)("needs-input")
         self.dot.set_visible(unread(tab))
         pinned = self.win.tab_pinned(tab)
         self.pin.set_visible(pinned)
@@ -101,10 +102,10 @@ class PaneView(Gtk.Box):
         bar = Gtk.Box(css_classes=["cmux-tabbar"])
         bar.append(Gtk.ScrolledWindow(child=self.tabs, hexpand=True, vscrollbar_policy=Gtk.PolicyType.NEVER,
                                       hscrollbar_policy=Gtk.PolicyType.EXTERNAL))
-        for icon, tip, fn in (("tab-new-symbolic", "New Terminal Tab", lambda: win.new_tab(pane_id)),
-                              ("web-browser-symbolic", "New Browser Tab", lambda: win.new_browser_tab(pane_id)),
-                              ("view-dual-symbolic", "Split Right", lambda: win.split(pane_id, "right")),
-                              ("view-continuous-symbolic", "Split Down", lambda: win.split(pane_id, "down"))):
+        for icon, tip, fn in (("cmux-terminal-new-symbolic", "New Terminal Tab", lambda: win.new_tab(pane_id)),
+                              ("cmux-browser-new-symbolic", "New Browser Tab", lambda: win.new_browser_tab(pane_id)),
+                              ("cmux-split-right-symbolic", "Split Right", lambda: win.split(pane_id, "right")),
+                              ("cmux-split-down-symbolic", "Split Down", lambda: win.split(pane_id, "down"))):
             button = Gtk.Button(icon_name=icon, tooltip_text=tip, css_classes=["flat", "tabbar-button"])
             button.connect("clicked", lambda _b, fn=fn: fn())
             bar.append(button)
@@ -146,6 +147,7 @@ class PaneView(Gtk.Box):
             widget.pane = self.id
         self.stack.set_visible_child_name(str(current["surface"]) if current else "empty")
         attention = any(unread(t) for t in tabs) and not (is_active and current and current["surface"] == win.focused)
-        for css, on in (("active", is_active), ("inactive", not is_active), ("attention", attention)):
+        needs_input = any(win.needs_input(t) for t in tabs)
+        for css, on in (("active", is_active), ("inactive", not is_active), ("attention", attention), ("needs-input", needs_input)):
             (self.add_css_class if on else self.remove_css_class)(css)
         return current and win.surfaces.get(current["surface"])

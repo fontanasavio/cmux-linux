@@ -361,9 +361,23 @@ class HelperTest(unittest.TestCase):
         args = parse_args(["--working-directory", "/tmp", "--title", "logs", "-e", "tail", "-f", "x.log"])
         self.assertEqual((args.working_directory, args.title, args.command), ("/tmp", "logs", ["tail", "-f", "x.log"]))
         self.assertEqual(parse_args(["--", "htop", "-d", "5"]).command, ["htop", "-d", "5"])
+        # a `--` inside the command belongs to the command
+        self.assertEqual(parse_args(["-e", "git", "log", "--", "file"]).command, ["git", "log", "--", "file"])
+        self.assertEqual(parse_args(["--", "git", "log", "--", "file"]).command, ["git", "log", "--", "file"])
+        self.assertEqual(parse_args(["--title", "t", "-e", "npm", "run", "x", "--", "--flag"]).command, ["npm", "run", "x", "--", "--flag"])
+        self.assertEqual(parse_args(["--command=top", "-b"]).command, ["top", "-b"])
         for bad in (["--bogus"], ["-e"], ["--session"]):
             with self.assertRaises(CliError):
                 parse_args(bad)
+
+    def test_the_tab_bar_icons_ship_with_the_package(self):
+        import cmux_gtk
+        names = ("cmux-terminal-new", "cmux-browser-new", "cmux-split-right", "cmux-split-down")
+        folder = os.path.join(os.path.dirname(cmux_gtk.__file__), "icons", "hicolor", "scalable", "actions")
+        for name in names:
+            path = os.path.join(folder, f"{name}-symbolic.svg")
+            self.assertTrue(os.path.isfile(path), path)
+            self.assertIn(f'"{name}-symbolic"', open(os.path.join(os.path.dirname(cmux_gtk.__file__), "panes.py")).read())
 
     def test_plain_click_leaves_one_selected_workspace(self):
         """A clicked card stayed selected after switching: the one-click MULTIPLE ListBox adds rows to the selection."""
@@ -1022,12 +1036,14 @@ class TasksCliTest(unittest.TestCase):
         with self.assertRaises(SystemExit) as raised:  # "#9" can only be a number, and there is no card #9
             self.call("move", "#9", "done")
         self.assertIn("no task", str(raised.exception))
-        # a plain selector is an id prefix first: a card whose id starts with "2" wins over card #2
+        # a digit-only selector is the card number, even when some id starts with that digit; the id still works whole or as a longer prefix
         state = self.store.state_file("main")
         state["workspaces"]["k-cmux"]["kanban"][0]["id"] = "2abc"
+        state["workspaces"]["k-cmux"]["kanban"][1]["id"] = "2def"
         state.save()
-        self.call("move", "2", "done")
-        self.assertEqual({c["id"]: c["column"] for c in json.loads(self.call("list", "--json"))}, {"2abc": "done", second: "doing"})
+        self.call("move", "2", "done")  # card #2 (id 2def), not "several ids start with 2"
+        self.call("update", "2ab", "--title", "by prefix")
+        self.assertEqual({c["id"]: c["column"] for c in json.loads(self.call("list", "--json"))}, {"2abc": "todo", "2def": "done"})
 
     def test_an_agent_answers_a_waiting_card(self):
         ident = self.call("add", "wait for QA", "--tags", "waiting,bug", "--column", "doing")

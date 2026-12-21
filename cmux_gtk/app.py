@@ -81,15 +81,25 @@ def parse_args(argv):
     parser.add_argument("--title", help="name for the new workspace")
     parser.add_argument("--hold", action="store_true", help="keep the terminal open after the command ends")
     parser.add_argument("-e", "-x", "--command", nargs=argparse.REMAINDER, help="run this command in a new workspace")
-    if "--" in argv:  # `cmux-gtk [options] -- command args` is the same as -e
-        cut = argv.index("--")
-        argv = argv[:cut] + ["-e", *argv[cut + 1:]]
+    # Everything after -e/-x/--command, or after a bare `--` when no such flag came first, is the command, kept as typed:
+    # argparse would stop at a `--` inside it (`-e git log -- file`) and leave the rest unparsed.
+    flags = [i for i, a in enumerate(argv) if a in ("-e", "-x", "--command") or a.startswith("--command=")]
+    cut = next((i for i, a in enumerate(argv) if a == "--"), None)
+    command = None
+    if flags and (cut is None or flags[0] < cut):
+        first = flags[0]
+        command = ([argv[first].partition("=")[2]] if argv[first].startswith("--command=") else []) + argv[first + 1:]
+        argv = argv[:first]
+    elif cut is not None:
+        command, argv = argv[cut + 1:], argv[:cut]
     try:
         args, unknown = parser.parse_known_args(argv)
     except argparse.ArgumentError as e:
         raise CliError(str(e)) from None
     if unknown:
         raise CliError(f"unrecognized arguments: {' '.join(unknown)}")
+    if command is not None:
+        args.command = command
     if args.command == []:
         raise CliError("-e needs a command")
     args.help_text = parser.format_help()
@@ -166,6 +176,7 @@ class App(Adw.Application):
         stripes.load_from_string(STRIPE_CSS)
         for provider in (css, stripes):
             Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        Gtk.IconTheme.get_for_display(Gdk.Display.get_default()).add_search_path(os.path.join(os.path.dirname(__file__), "icons"))
         self.apply_settings()
         if self.socket or self.session:
             return self.open_window(self.session or "main", self.socket, then)

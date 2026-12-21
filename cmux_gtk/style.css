@@ -25,6 +25,12 @@
 /* Panes: a thin tab bar like the Mac app's, a blue ring when a tab needs attention. */
 .cmux-pane { border: 2px solid transparent; border-radius: 4px; }
 .cmux-pane.attention { border-color: var(--accent-color); }
+/* An agent waiting for the person (blocked, or a permission request in the Feed): an amber ring that wins over the blue one,
+   a tinted tab bar, and no dimming even when the pane is not the active one. */
+.cmux-pane.needs-input { border-color: @warning_color; }
+.cmux-pane.needs-input.active .cmux-tabbar, .cmux-pane.needs-input.inactive .cmux-tabbar { background: alpha(@warning_color, 0.18); border-bottom-color: alpha(@warning_color, 0.5); }
+.cmux-pane.needs-input.inactive .pane-content { opacity: 1; }
+.cmux-pane .cmux-tab.needs-input { background: alpha(@warning_color, 0.28); }
 .cmux-pane.flash { border-color: @warning_color; }
 .cmux-pane.inactive .pane-content { opacity: 0.86; }
 .cmux-tabbar { min-height: 30px; padding: 0 4px; background: alpha(@window_fg_color, 0.04);

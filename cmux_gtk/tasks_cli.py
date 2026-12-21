@@ -49,11 +49,16 @@ def pick_workspace(workspaces, selector, terminal):
 
 
 def find_task(info, prefix):
-    """A task by id prefix or by the number the board shows (`7` or `#7`); a selector matching two cards is refused."""
+    """A task by the number the board shows (`7` or `#7`) or by id prefix. Ids are random hex, so a digit-only selector
+    like `2` is also the start of some ids: the exact id comes first, then the number, and only then an id prefix, so
+    `move 2 done` always means card #2 and never depends on which ids happen to start with a 2."""
+    every = kanban.tasks(info)
     number = prefix.removeprefix("#")
-    found = [] if prefix.startswith("#") else [t for t in kanban.tasks(info) if t["id"].startswith(prefix)]
-    if not found and number.isascii() and number.isdigit():  # an id prefix wins; `#7` is always the number
-        found = [t for t in kanban.tasks(info) if t["number"] == int(number)]
+    found = [] if prefix.startswith("#") else [t for t in every if t["id"] == prefix]
+    if not found and number.isascii() and number.isdigit():
+        found = [t for t in every if t["number"] == int(number)]
+    if not found and not prefix.startswith("#"):
+        found = [t for t in every if t["id"].startswith(prefix)]
     if len(found) != 1:
         sys.exit(f"cmux tasks: {'no task' if not found else 'several tasks'} with id or number {prefix!r}")
     return found[0]
