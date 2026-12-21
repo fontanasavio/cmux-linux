@@ -81,6 +81,13 @@ single-instance identity.
   the split); drag tabs between panes; double-click to rename, middle-click to close. Drag dividers to resize.
   New terminals and splits open in the folder the workspace's first terminal reported, or in `~` until one did; the
   card's Open New Terminals in the Current Folder pins another folder, which wins.
+- A pane and its tab turn amber while an agent waits for you: it is blocked, or its permission request sits in the Feed
+  (a blue ring means an unread notification). Cards and the Feed show how long an agent has been in its state ("Done ·
+  12m", "Working · 3m"); one that works longer than Settings → Notifications says (30 minutes by default, 0 never) is
+  reported once, and when an agent that claimed a task stops, a toast offers to move it to Done.
+- Copy: Ctrl+Shift+Alt+C copies the visible screen and Ctrl+Shift+Alt+A the whole scrollback; Ctrl+Shift+Y copies a code
+  block of Claude Code's last answer (a list when there are several) and Ctrl+Shift+Alt+Y the whole answer, taken from its
+  transcript so no indent, wrapped lines or box characters come along.
 - Pin Tab (tab right-click menu): the tab shows a pin instead of its close button, Close Tab, middle-click, Close Other
   Tabs and Close Workspace leave it alone, and the server's idle-close policy for its terminal is cleared.
   A terminal whose attach stream the server drops (`detached` without a reason, as when a fast program like Codex
@@ -93,8 +100,13 @@ single-instance identity.
   permission requests follow the same switches); Ctrl+Super+U puts the current one back as oldest unread and
   jumps to the next.
 - Browser tabs with address bar, back/forward/reload, developer tools and find; Ctrl+click a link in a terminal.
-  Downloads go to the Downloads folder. Import Logins from Another Browser copies the cookies of Firefox, Chrome,
-  Chromium, Brave or Edge (Chromium browsers' cookies are decrypted with their key from the desktop keyring).
+  A page that does not load shows why (with Try again; a local https address with a self-signed certificate also offers
+  Continue anyway, for that tab session only). Camera, microphone, location and notification requests ask first.
+  Sign-in popups (window.open) open as a real popup tied to the page; a clicked new-window link opens a tab, web
+  addresses only. The phone button sends a phone user agent in a 390 px view; Ctrl+wheel zooms, Ctrl+P prints, the
+  site icon shows in the address bar. Downloads go to the Downloads folder, with a Show in Folder button when done.
+  Import Logins from Another Browser copies the cookies of Firefox, Chrome, Chromium, Brave or Edge (Chromium browsers'
+  cookies are decrypted with their key from the desktop keyring), all sites or one (`github.com`), read off the UI thread.
 - Drop files on a terminal to type their quoted paths; in an SSH workspace they are uploaded to the host first.
 - Right sidebar (Ctrl+Alt+B) with these modes:
   - Dock: terminals and browsers beside the main area, with the same splits and tabs, kept per workspace. A project's
@@ -110,20 +122,37 @@ single-instance identity.
   - Files: the repository's file tree; a file opens in `$VISUAL`/`$EDITOR`, right-click inserts or copies its path.
   - Find: text search of the focused terminal's repository (ripgrep, else git grep or grep); a result opens at its
     line in `$VISUAL`/`$EDITOR`.
-  - Tasks (the ☑ button beside the bell, or Toggle Tasks in the palette), its own panel without the other tabs: the current workspace's board with To do, In progress and Done side by side. `+` adds a task
-    to a column; drag a card to another column or place, or use its ⋮ menu (Edit, Description… (plain text, shown under the title), Move to…, Priority: Urgent/High/Medium/Low in the workspace red/orange/yellow/blue, Tag: Feature/Bug/Idea/Doubt in teal/pink/purple/gray, and Waiting (on someone's answer) as an amber outline with a dashed card, Move Up/Down, Delete),
-    which also works from the keyboard. Tasks are kept in this window's session state under the workspace's durable
+  - Tasks (the ☑ button beside the bell, or Toggle Tasks in the palette; the button toggles it), its own panel without the other tabs: the current workspace's board, as three columns (To do, In progress, Done) or as a list, chosen with the two buttons in its header and remembered. The 📌 pin beside the title locks the panel's width: while it is on, the divider cannot be dragged (other right-sidebar tabs still resize). `+` adds a task
+    to a column. Every card has a number (`#1`, `#2`, … in order of creation) and the date and time it was made, and a column lists its cards oldest first, so the order is the order of creation (there is no manual reordering). Drag a card to another column or section to change its status, or use its ⋮ menu (Edit, Description… (plain text, shown under the title), Move to…, Priority: Urgent/High/Medium/Low in the workspace red/orange/yellow/blue, Tag: Feature/Bug/Idea/Doubt in teal/pink/purple/gray, Waiting (on someone's answer) as an amber outline with a dashed card, Clear Result, Delete),
+    which also works from the keyboard. The 👁 button beside ⋮ (or Enter on a focused card) opens the whole card in a popover: number, name, date, time, status and the full description; its close button or a click outside closes it. A Waiting card has ✓ OK and ✗ Failed buttons: OK moves it to Done, Failed back to In progress; either way it stops waiting and keeps an OK or Failed chip (Resolve in the ⋮ menu does the same).
+    The list view shows To do, In progress and Done as sections (click a header to fold it; Done starts folded) with a filter bar (text, `#number`, tag, priority) and G2 rows with the same chips, date and a one-line description. Cards made before dates existed are numbered by their stored order and sort first. Tasks are kept in this window's session state under the workspace's durable
     key, separate from its status and checklist, and stay local: nothing is synced.
     `cmux-gtk tasks` reads and changes the board from a terminal or an agent (Codex, Claude Code), and the open window
     follows the change at once, by watching the session state file. Inside a cmux terminal it acts on that terminal's
-    workspace; elsewhere pass `-w <name|ws_id|key>` (and `--session`). `list [--json] [--column C]`,
+    workspace; elsewhere pass `-w <name|ws_id|key>` (and `--session`). `list [--json] [--column C]` (oldest first, with number, date and result),
     `add TITLE [--column C] [--priority P] [--tags a,b] [--description T]` (prints the id), `update ID [--title]
-    [--column] [--priority none|urgent|high|medium|low] [--tags a,b|""] [--description]`, `move ID COLUMN`, `delete ID`;
-    an id may be a unique prefix, or the card's number (`7` or `#7`). Columns: todo, doing, done. Tags: feature, bug,
-    idea, doubt, waiting. Claude Code started in a cmux terminal is told about the board and this command at the start
-    of each session, through a SessionStart hook the app keeps in `~/.claude/settings.json` (Settings → Tell Claude
-    Code about cmux; on by default, and silent in any other terminal).
-- Closing a tab ends its terminal, as on macOS. Reopen Last Closed brings back the tab, browser or workspace in the
+    [--column] [--priority none|urgent|high|medium|low] [--tags a,b|""] [--description]`, `move ID COLUMN`,
+    `resolve ID ok|failed` (answers a Waiting task: ok moves it to done, failed back to doing), `claim ID [--agent NAME]`
+    (this terminal's agent takes the task: it goes In progress, with a chip that opens the terminal; another open terminal
+    cannot take it without `--force`) and `release ID`, `delete ID`;
+    an id may be a unique prefix, or the card's number (`7` or `#7`; a digit-only selector is the number first). Columns: todo, doing, done. Tags: feature, bug,
+    idea, doubt, waiting. Claude Code started in a cmux terminal is told about the board, claims and the Log at the start
+    of each session (and gets the last Log entries), through a SessionStart hook the app keeps in `~/.claude/settings.json`
+    (Settings → Tell Claude Code about cmux; on by default, and silent in any other terminal).
+  - Log (the Log tab of the Tasks panel): what each session did, decided and left open, per workspace, newest first, kept
+    beside the board. `cmux-gtk log add "text"` (or `-` to read stdin), `log list [--last N] [--json]` and `log delete ID` work
+    from a terminal or an agent; the panel also adds, copies and deletes (with Undo) entries.
+    To let another agent use the board (Codex, Gemini…), add to its AGENTS.md: "The cmux Tasks board of this workspace is
+    managed with `cmux-gtk tasks` (run `cmux-gtk tasks --help`): `list --json`, `add "title" --column todo`,
+    `claim N --agent NAME`, `move N doing|done`, `update N --description …`, `resolve N ok|failed` for a card tagged
+    waiting. Do not edit the state file by hand."
+- Closing a tab ends its terminal, as on macOS, and so does closing a workspace (Settings, Workspaces: turn on "leaves its
+  terminals running" to keep them, listed under Terminals Without a Tab). Reopen Closed Workspace lists the closed ones
+  (one is reopened at once) and rebuilds the splits, tabs, folders and URLs, puts back every terminal that is still
+  running with its process and screen, and restores the Tasks board, checklist, color and description (only the main
+  screen of a workspace is rebuilt). Recover Tasks Board… (palette) and `cmux-gtk tasks orphans` / `adopt KEY` copy the
+  board of a workspace that no longer exists into this one; the original is never deleted. A state file that cannot be
+  read is copied to `main.json.corrupt-<time>` before it is replaced. Reopen Last Closed brings back the tab, browser or workspace in the
   same place; Terminals Without a Tab lists terminals the server still runs unseen and puts them back into a tab.
 - Quit leaves the terminals and the `cmux-tui` server running for the next launch. Main menu → Quit and End
   Everything… ends every terminal of the session (agents included), stops the server and what they left running, then quits.
