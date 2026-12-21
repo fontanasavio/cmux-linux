@@ -180,6 +180,7 @@ Feed bridge here; SF Symbol icons in `cmux.json` are ignored.
 | `build-deb.sh` | Builds `dist/cmux-gtk_<version>_<arch>.deb` (app, server, desktop entry, icon) after `./install.sh` |
 | `com.cmuxterm.gtk.desktop` | Desktop entry template |
 | `assets/cmux.png` | App icon, from the cmux macOS app |
+| `cmux_gtk/icons/` | Tab bar icons (New Terminal, New Browser, Split Right, Split Down) from [Phosphor Icons](https://github.com/phosphor-icons/core), MIT, see `LICENSE-phosphor.txt` |
 | `test_cmux_gtk.py` | Tests, including end-to-end ones against a real server |
 
 ## Test
