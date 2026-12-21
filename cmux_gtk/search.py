@@ -53,7 +53,7 @@ class SearchPanel(Gtk.Box):
         self.win, self.root, self.proc, self.count, self.last_path, self.pending = win, None, None, 0, None, b""
         header = Gtk.Box(spacing=6)
         header.append(Gtk.Label(label="Find in Directory", xalign=0, hexpand=True, css_classes=["heading"]))
-        close = Gtk.Button(icon_name="cmux-window-close-symbolic", tooltip_text="Close", css_classes=["flat", "circular"])
+        close = Gtk.Button(icon_name="window-close-symbolic", tooltip_text="Close", css_classes=["flat", "circular"])
         close.connect("clicked", lambda _b: win.show_search(False))
         header.append(close)
         self.root_label = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.START, css_classes=["dim-label", "caption"])

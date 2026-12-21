@@ -305,7 +305,7 @@ class FeedPanel(Gtk.Box):
         self.win = win
         self.list = Gtk.ListBox(css_classes=["boxed-list"], selection_mode=Gtk.SelectionMode.NONE, valign=Gtk.Align.START)
         self.list.connect("row-activated", lambda _l, row: getattr(row, "surface", None) is not None and win.jump_to_surface(row.surface))
-        self.empty = Adw.StatusPage(icon_name="cmux-object-select-symbolic", title="Nothing needs you",
+        self.empty = Adw.StatusPage(icon_name="object-select-symbolic", title="Nothing needs you",
                                     description="Agents that wait for input, permission requests and finished turns show up here.",
                                     vexpand=True)
         self.stack = Gtk.Stack(vexpand=True)
@@ -336,8 +336,8 @@ class FeedPanel(Gtk.Box):
                 status = win.agent_status(tab)
                 if status in groups:
                     groups[status].append((ws, tab))
-        for status, icon, label in (("blocked", "cmux-dialog-warning-symbolic", "Needs input"), ("done", "cmux-object-select-symbolic", "Finished"),
-                                    ("working", "cmux-content-loading-symbolic", "Working")):
+        for status, icon, label in (("blocked", "dialog-warning-symbolic", "Needs input"), ("done", "object-select-symbolic", "Finished"),
+                                    ("working", "content-loading-symbolic", "Working")):
             for ws, tab in groups[status]:
                 note = next((n["body"] or n["title"] for n in win.notifications.items if n["surface"] == tab["surface"]), "")
                 age = win.agent_age(tab)

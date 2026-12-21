@@ -71,7 +71,7 @@ class DockPanel(Gtk.Stack):
         super().__init__()
         self.win = win
         self.content = Adw.Bin(vexpand=True, hexpand=True)
-        self.empty = Adw.StatusPage(icon_name="cmux-view-dual-symbolic", title="Dock",
+        self.empty = Adw.StatusPage(icon_name="view-dual-symbolic", title="Dock",
                                     description="Terminals and browsers that stay beside your work: logs, servers, tests.")
         buttons = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, halign=Gtk.Align.CENTER)
         for label, fn in (("New Terminal", lambda: self.create("terminal")), ("New Browser", lambda: self.create("browser")),

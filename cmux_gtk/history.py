@@ -296,7 +296,7 @@ class UnplacedDialog(Adw.Dialog):
         body.append(self.list)
         self.stack = Gtk.Stack()
         self.stack.add_named(Gtk.ScrolledWindow(child=body, vexpand=True), "list")
-        self.stack.add_named(Adw.StatusPage(icon_name="cmux-utilities-terminal-symbolic", title="Every terminal has a tab"), "empty")
+        self.stack.add_named(Adw.StatusPage(icon_name="utilities-terminal-symbolic", title="Every terminal has a tab"), "empty")
         self.stack.set_visible_child_name("list" if terminals else "empty")
         header = Adw.HeaderBar()
         self.end_all = Gtk.Button(label="End All", css_classes=["destructive-action"], sensitive=bool(terminals))

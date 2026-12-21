@@ -20,7 +20,7 @@ class SettingsDialog(Adw.PreferencesDialog):
         super().__init__(title="Settings", search_enabled=True)
         self.app, self.settings = app, app.settings
 
-        page = Adw.PreferencesPage(title="General", icon_name="cmux-preferences-system-symbolic")
+        page = Adw.PreferencesPage(title="General", icon_name="preferences-system-symbolic")
         look = Adw.PreferencesGroup(title="Appearance", description="Defaults come from your Ghostty config, like cmux on macOS. "
                                     "Follow system switches between cmux Light and cmux Dark with the desktop.")
         names = ["Ghostty config", "Follow system (light/dark)"] + theme.theme_names()
@@ -35,7 +35,7 @@ class SettingsDialog(Adw.PreferencesDialog):
         font = Gtk.FontDialogButton(dialog=Gtk.FontDialog(), valign=Gtk.Align.CENTER, use_font=True)
         font.set_font_desc(theme.font(app.theme, self.settings["font"]))
         picked = font.connect("notify::font-desc", lambda b, _p: self.set("font", b.get_font_desc().to_string()))
-        reset = Gtk.Button(icon_name="cmux-edit-clear-symbolic", tooltip_text="Use the Ghostty config", valign=Gtk.Align.CENTER, css_classes=["flat"])
+        reset = Gtk.Button(icon_name="edit-clear-symbolic", tooltip_text="Use the Ghostty config", valign=Gtk.Align.CENTER, css_classes=["flat"])
 
         def use_ghostty_font(_button):
             self.set("font", "")
@@ -128,7 +128,7 @@ class SettingsDialog(Adw.PreferencesDialog):
         page.add(browser)
         self.add(page)
 
-        keys = Adw.PreferencesPage(title="Keyboard Shortcuts", icon_name="cmux-input-keyboard-symbolic")
+        keys = Adw.PreferencesPage(title="Keyboard Shortcuts", icon_name="input-keyboard-symbolic")
         group = Adw.PreferencesGroup(title="Keyboard Shortcuts", description="Click a shortcut to record a new one.")
         reset_all = Gtk.Button(label="Reset All", css_classes=["flat"], valign=Gtk.Align.CENTER)
         reset_all.connect("clicked", lambda _b: self.reset_shortcuts())

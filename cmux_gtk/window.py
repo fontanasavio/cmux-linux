@@ -116,23 +116,23 @@ class Window(Adw.ApplicationWindow):
         self.sidebar.connect("row-activated", self.on_workspace_clicked)
         side = Adw.ToolbarView(content=Gtk.ScrolledWindow(child=self.sidebar, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER))
         side_header = Adw.HeaderBar(show_title=False, show_end_title_buttons=False)
-        side_header.pack_start(icon_button("cmux-sidebar-show-symbolic", "Toggle Sidebar", "win.toggle-sidebar"))
-        self.bell = Gtk.MenuButton(icon_name="cmux-preferences-system-notifications-symbolic", tooltip_text="Notifications",
+        side_header.pack_start(icon_button("sidebar-show-symbolic", "Toggle Sidebar", "win.toggle-sidebar"))
+        self.bell = Gtk.MenuButton(icon_name="preferences-system-notifications-symbolic", tooltip_text="Notifications",
                                    popover=NotificationsPopover(self), focus_on_click=False)
         self.bell_badge = Gtk.Label(css_classes=["bell-badge"], halign=Gtk.Align.END, valign=Gtk.Align.START,
                                     visible=False, can_target=False)
         bell = Gtk.Overlay(child=self.bell)
         bell.add_overlay(self.bell_badge)
         side_header.pack_start(bell)
-        side_header.pack_start(icon_button("cmux-checkbox-checked-symbolic", "Tasks", "win.show-tasks"))
-        side_header.pack_start(icon_button("cmux-list-add-symbolic", "New Workspace", "win.new-workspace"))
-        side_header.pack_start(icon_button("cmux-go-previous-symbolic", "Back", "win.back"))
-        side_header.pack_start(icon_button("cmux-go-next-symbolic", "Forward", "win.forward"))
+        side_header.pack_start(icon_button("checkbox-checked-symbolic", "Tasks", "win.show-tasks"))
+        side_header.pack_start(icon_button("list-add-symbolic", "New Workspace", "win.new-workspace"))
+        side_header.pack_start(icon_button("go-previous-symbolic", "Back", "win.back"))
+        side_header.pack_start(icon_button("go-next-symbolic", "Forward", "win.forward"))
         side.add_top_bar(side_header)
 
         self.title_widget = Adw.WindowTitle(title="cmux")
         header = Adw.HeaderBar(title_widget=self.title_widget)
-        self.sidebar_button = icon_button("cmux-sidebar-show-symbolic", "Show Sidebar", "win.toggle-sidebar")
+        self.sidebar_button = icon_button("sidebar-show-symbolic", "Show Sidebar", "win.toggle-sidebar")
         header.pack_start(self.sidebar_button)
         menu = Gio.Menu()
         for label, action in (("New Window", "win.new-window"), ("Command Palette", "win.command-palette"),
@@ -140,8 +140,8 @@ class Window(Adw.ApplicationWindow):
                               ("Settings", "win.settings"), ("Reload Configuration", "win.reload-config"), ("About cmux", "win.about"),
                               ("Quit and End Everything…", "win.quit-all")):
             menu.append(label, action)
-        header.pack_end(Gtk.MenuButton(icon_name="cmux-open-menu-symbolic", menu_model=menu, primary=True, tooltip_text="Main Menu"))
-        header.pack_end(icon_button("cmux-system-search-symbolic", "Command Palette", "win.command-palette"))
+        header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, primary=True, tooltip_text="Main Menu"))
+        header.pack_end(icon_button("system-search-symbolic", "Command Palette", "win.command-palette"))
 
         self.find_entry = Gtk.SearchEntry(placeholder_text="Find", width_chars=30)
         self.find_entry.connect("search-changed", lambda e: self.find(e.get_text()))
@@ -155,7 +155,7 @@ class Window(Adw.ApplicationWindow):
         self.find_entry.add_controller(shift_enter)
         find_box = Gtk.Box(spacing=6)
         find_box.append(self.find_entry)
-        for icon, tip, backwards in (("cmux-go-up-symbolic", "Find Previous", True), ("cmux-go-down-symbolic", "Find Next", False)):
+        for icon, tip, backwards in (("go-up-symbolic", "Find Previous", True), ("go-down-symbolic", "Find Next", False)):
             button = Gtk.Button(icon_name=icon, tooltip_text=tip, css_classes=["flat"])
             button.connect("clicked", lambda _b, backwards=backwards: self.find(self.find_entry.get_text(), backwards))
             find_box.append(button)
@@ -184,7 +184,7 @@ class Window(Adw.ApplicationWindow):
         self.right_stack.connect("notify::visible-child-name", lambda *_: self.on_right_mode())
         right_header = Gtk.Box(spacing=6, css_classes=["right-header"])
         right_header.append(Gtk.StackSwitcher(stack=self.right_stack, hexpand=True))
-        hide = Gtk.Button(icon_name="cmux-window-close-symbolic", tooltip_text="Hide Right Sidebar", css_classes=["flat", "circular"])
+        hide = Gtk.Button(icon_name="window-close-symbolic", tooltip_text="Hide Right Sidebar", css_classes=["flat", "circular"])
         hide.connect("clicked", lambda _b: self.show_right(None))
         right_header.append(hide)
         self.right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, visible=False, css_classes=["right-sidebar"])
@@ -198,14 +198,14 @@ class Window(Adw.ApplicationWindow):
         self.tasks_stack.add_titled(self.log_panel, "log", "Log")
         tasks_header.append(Gtk.StackSwitcher(stack=self.tasks_stack))
         # Keyboard focus stays in the terminal after a click on these, as on the header buttons beside the bell.
-        self.tasks_pin = Gtk.ToggleButton(icon_name="cmux-view-pin-symbolic", active=bool(self.settings.get("tasks_pinned")),
+        self.tasks_pin = Gtk.ToggleButton(icon_name="view-pin-symbolic", active=bool(self.settings.get("tasks_pinned")),
                                           focus_on_click=False, css_classes=["flat", "circular", "tasks-pin"])
         self.tasks_pin.connect("toggled", self.on_tasks_pin)
         tasks_header.append(self.tasks_pin)
         tasks_header.append(Gtk.Box(hexpand=True))
-        as_columns = Gtk.ToggleButton(icon_name="cmux-view-grid-symbolic", tooltip_text="Columns", focus_on_click=False,
+        as_columns = Gtk.ToggleButton(icon_name="view-grid-symbolic", tooltip_text="Columns", focus_on_click=False,
                                       active=self.settings.get("tasks_view") != "list")
-        as_list = Gtk.ToggleButton(icon_name="cmux-view-list-symbolic", tooltip_text="List", focus_on_click=False, group=as_columns,
+        as_list = Gtk.ToggleButton(icon_name="view-list-symbolic", tooltip_text="List", focus_on_click=False, group=as_columns,
                                    active=self.settings.get("tasks_view") == "list")
         as_list.connect("toggled", lambda b: self.set_tasks_view("list" if b.get_active() else "columns"))
         views = Gtk.Box(css_classes=["linked"])
@@ -215,7 +215,7 @@ class Window(Adw.ApplicationWindow):
         self.tasks_stack.connect("notify::visible-child-name", lambda *_: (views.set_visible(self.tasks_stack.get_visible_child_name() == "tasks"),
                                                                           self.on_right_mode()))
         self.tasks_pin.set_tooltip_text("Unlock the Tasks panel width" if self.tasks_pin.get_active() else "Lock the Tasks panel width")
-        hide_tasks = Gtk.Button(icon_name="cmux-window-close-symbolic", tooltip_text="Hide Tasks", css_classes=["flat", "circular"])
+        hide_tasks = Gtk.Button(icon_name="window-close-symbolic", tooltip_text="Hide Tasks", css_classes=["flat", "circular"])
         hide_tasks.connect("clicked", lambda _b: self.show_right(None))
         tasks_header.append(hide_tasks)
         self.tasks_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, vexpand=True, visible=False)
@@ -577,7 +577,7 @@ class Window(Adw.ApplicationWindow):
         return GLib.SOURCE_REMOVE
 
     def status(self, title, description=None, action=None):
-        page = Adw.StatusPage(title=title, icon_name="cmux-utilities-terminal-symbolic",
+        page = Adw.StatusPage(title=title, icon_name="utilities-terminal-symbolic",
                               description=description and GLib.markup_escape_text(description, -1))  # markup; may hold server text
         if action:
             button = Gtk.Button(label=action[0], halign=Gtk.Align.CENTER, css_classes=["pill", "suggested-action"])

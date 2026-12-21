@@ -68,17 +68,17 @@ class WorkspaceRow(Gtk.ListBoxRow):
         self.stripe = Gtk.Box(width_request=3, visible=False, css_classes=["ws-stripe"])
         self.chevron = Gtk.Button(css_classes=["flat", "circular", "group-chevron"], visible=False, valign=Gtk.Align.CENTER)
         self.chevron.connect("clicked", lambda _b: self.group and win.toggle_group(self.group))
-        self.folder = Gtk.Image(icon_name="cmux-folder-symbolic", visible=False)
+        self.folder = Gtk.Image(icon_name="folder-symbolic", visible=False)
         self.badge = Gtk.Label(css_classes=["unread-badge"], valign=Gtk.Align.CENTER, visible=False)
         self.title = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END, css_classes=["workspace-title"])
         self.count = Gtk.Label(css_classes=["dim-label", "caption"], visible=False)
-        self.pin = Gtk.Image(icon_name="cmux-view-pin-symbolic", visible=False, tooltip_text="Pinned", css_classes=["dim-label"])
+        self.pin = Gtk.Image(icon_name="view-pin-symbolic", visible=False, tooltip_text="Pinned", css_classes=["dim-label"])
         self.spinner = Adw.Spinner(width_request=14, height_request=14, visible=False, tooltip_text="Agent working")
         self.state = Gtk.Label(css_classes=["meta", "agent-state"], visible=False)
         self.status = Gtk.Label(css_classes=["status-chip"], visible=False, valign=Gtk.Align.CENTER)
         self.checklist = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, visible=False)
         self.checks = None
-        self.add_button = Gtk.Button(icon_name="cmux-list-add-symbolic", tooltip_text="New Workspace in Group", visible=False,
+        self.add_button = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="New Workspace in Group", visible=False,
                                      css_classes=["flat", "circular", "group-add"], valign=Gtk.Align.CENTER)
         self.add_button.connect("clicked", lambda _b: self.group and win.new_workspace_in_group(self.group, after=None))
         top = Gtk.Box(spacing=6)
@@ -133,7 +133,7 @@ class WorkspaceRow(Gtk.ListBoxRow):
         for widget in (self.chevron, self.folder, self.add_button):
             widget.set_visible(header)
         if header:
-            self.chevron.set_icon_name("cmux-pan-end-symbolic" if group.get("collapsed") else "cmux-pan-down-symbolic")
+            self.chevron.set_icon_name("pan-end-symbolic" if group.get("collapsed") else "pan-down-symbolic")
             self.chevron.set_tooltip_text("Expand Group" if group.get("collapsed") else "Collapse Group")
         show(self.count, str(member_count) if header and member_count > 1 else "")
         self.pin.set_visible(pinned)
