@@ -82,10 +82,7 @@ class TabButton(Gtk.Box):
 
     def update(self, tab, pane_id, index, current):
         self.pane_id, self.index = pane_id, index
-        title = self.win.tab_title(tab)
-        self.label.set_label(title)
-        self.set_tooltip_text(title)
-        self.update_property([Gtk.AccessibleProperty.LABEL], [title])
+        self.retitle(self.win.tab_title(tab))
         self.update_state([Gtk.AccessibleState.SELECTED], [int(current)])  # GTK stores this state as an int
         state = "blocked" if self.win.needs_input(tab) else self.win.agent_status(tab)
         self.icon.set_visible_child_name(state if state in ("working", "blocked") else "browser" if tab["kind"] == "browser" else "pty")
@@ -95,6 +92,11 @@ class TabButton(Gtk.Box):
         self.pin.set_visible(pinned)
         self.close.set_visible(not pinned)
         (self.add_css_class if current else self.remove_css_class)("active")
+
+    def retitle(self, title):
+        self.label.set_label(title)
+        self.set_tooltip_text(title)
+        self.update_property([Gtk.AccessibleProperty.LABEL], [title])
 
     def on_pressed(self, gesture, n_press, x, y):
         button = gesture.get_current_button()
