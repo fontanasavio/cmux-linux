@@ -2191,6 +2191,49 @@ class PortScanTest(unittest.TestCase):
         self.assertEqual(redraws, [1])
 
 
+class FeedKeepsInputTest(unittest.TestCase):
+    """The Feed is redrawn by many events: what you typed or ticked in a pending request must survive that."""
+
+    def test_a_pending_request_keeps_its_widgets(self):
+        import gi
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from types import SimpleNamespace
+
+        from gi.repository import Gtk
+
+        from cmux_gtk.feed import FeedPanel
+        if not Gtk.init_check():
+            self.skipTest("needs a display")
+
+        def plan(rid):
+            return {"id": rid, "request": {"payload": {"tool_name": "ExitPlanMode", "tool_input": {"plan": "p"}}}}
+        feed = SimpleNamespace(requests={"a": plan("a")})
+        app = SimpleNamespace(feed=feed, windows=list)
+        panel = FeedPanel(SimpleNamespace(app=app, tree={"workspaces": []}, notifications=SimpleNamespace(items=[])))
+        panel.refresh()
+        entry = next(w for w in self.widgets(panel.list) if isinstance(w, Gtk.Entry))
+        entry.set_text("use the other file")
+        row, moves = panel.request_rows["a"], []
+        row.connect("notify::parent", lambda *_: moves.append(1))
+        feed.requests["b"] = plan("b")
+        panel.refresh()
+        self.assertEqual(entry.get_text(), "use the other file")
+        self.assertEqual(moves, [])  # never taken out of the list, so the cursor stays in the entry
+        self.assertEqual([row.get_index() for row in panel.request_rows.values()], [0, 1])
+        del feed.requests["a"]  # answered
+        panel.refresh()
+        self.assertEqual(list(panel.request_rows), ["b"])
+        self.assertIsNone(row.get_parent())
+
+    def widgets(self, widget):
+        child = widget.get_first_child()
+        while child is not None:
+            yield child
+            yield from self.widgets(child)
+            child = child.get_next_sibling()
+
+
 class BrowserHelpersTest(unittest.TestCase):
     def test_popups_only_open_web_pages(self):
         from cmux_gtk import browser
