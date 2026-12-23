@@ -303,6 +303,7 @@ class FeedPanel(Gtk.Box):
     def __init__(self, win):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_top=8, margin_start=8, margin_end=8)
         self.win = win
+        self.request_rows, self.status_rows = {}, []  # a request keeps its row until answered: it holds what was typed
         self.list = Gtk.ListBox(css_classes=["boxed-list"], selection_mode=Gtk.SelectionMode.NONE, valign=Gtk.Align.START)
         self.list.connect("row-activated", lambda _l, row: getattr(row, "surface", None) is not None and win.jump_to_surface(row.surface))
         self.empty = Adw.StatusPage(icon_name="object-select-symbolic", title="Nothing needs you",
@@ -321,15 +322,28 @@ class FeedPanel(Gtk.Box):
         return None, None
 
     def refresh(self):
-        self.list.remove_all()
         win, feed = self.win, getattr(self.win.app, "feed", None)
-        count = 0
+        pending = {}
         for item in list(feed.requests.values()) if feed else []:
             surface, ws = self.surface_of(item["request"].get("terminal_id"))
             if surface is None and win.app.windows() and win is not win.app.windows()[0]:
                 continue  # a request from no visible terminal shows in the first window only
-            self.list.append(self.permission_row(item, surface, ws))
-            count += 1
+            pending[item["id"]] = item, surface, ws
+        for row in self.status_rows:
+            self.list.remove(row)
+        self.status_rows = []
+        for rid in [r for r in self.request_rows if r not in pending]:
+            self.list.remove(self.request_rows.pop(rid))
+        for index, (rid, (item, surface, ws)) in enumerate(pending.items()):
+            row = self.request_rows.get(rid)
+            if row is None:
+                row = self.request_rows[rid] = self.permission_row(item)
+                self.list.insert(row, index)
+            row.surface = surface
+            row.set_activatable(surface is not None)
+            row.where.set_label(win.workspace_title(ws) if ws is not None else "")
+            row.where.set_visible(ws is not None)
+        count = len(pending)
         groups = {"blocked": [], "done": [], "working": []}
         for ws in (win.tree or {}).get("workspaces", []):
             for _pane, tab in tabs_of(ws):
@@ -347,10 +361,11 @@ class FeedPanel(Gtk.Box):
                 row.add_prefix(Gtk.Image(icon_name=icon))
                 row.surface = tab["surface"]
                 self.list.append(row)
+                self.status_rows.append(row)
                 count += 1
         self.stack.set_visible_child_name("list" if count else "empty")
 
-    def permission_row(self, item, surface, ws):
+    def permission_row(self, item):
         request, payload = item["request"], item["request"]["payload"]
         tool, detail = describe(payload)
         data, agent = tool_input(payload), str(request.get("agent") or "agent")
@@ -407,13 +422,13 @@ class FeedPanel(Gtk.Box):
             choices.append(("Allow", "suggested-action", lambda: reply("allow")))
         for note in request.get("context") or []:  # what the automatic reviewers said before asking you
             box.append(Gtk.Label(label=str(note), xalign=0, wrap=True, css_classes=["caption", "warning"]))
-        if ws is not None:
-            box.append(Gtk.Label(label=f"{self.win.workspace_title(ws)}", xalign=0, css_classes=["dim-label", "caption"]))
+        where = Gtk.Label(xalign=0, css_classes=["dim-label", "caption"])  # the workspace, filled in by refresh()
+        box.append(where)
         for label, css, fn in choices:
             button = Gtk.Button(label=label, css_classes=[css] if css else [])
             button.connect("clicked", lambda _b, fn=fn: fn())
             buttons.append(button)
         box.append(buttons)
-        row = Gtk.ListBoxRow(child=box, activatable=surface is not None)
-        row.surface = surface
+        row = Gtk.ListBoxRow(child=box)
+        row.where = where
         return row
