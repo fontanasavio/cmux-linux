@@ -35,7 +35,7 @@ class SettingsDialog(Adw.PreferencesDialog):
         font = Gtk.FontDialogButton(dialog=Gtk.FontDialog(), valign=Gtk.Align.CENTER, use_font=True)
         font.set_font_desc(theme.font(app.theme, self.settings["font"]))
         picked = font.connect("notify::font-desc", lambda b, _p: self.set("font", b.get_font_desc().to_string()))
-        reset = Gtk.Button(icon_name="edit-clear-symbolic", tooltip_text="Use the Ghostty config", valign=Gtk.Align.CENTER, css_classes=["flat"])
+        reset = Gtk.Button(icon_name="edit-undo-symbolic", tooltip_text="Use the Ghostty config", valign=Gtk.Align.CENTER, css_classes=["flat"])
 
         def use_ghostty_font(_button):
             self.set("font", "")

@@ -391,7 +391,7 @@ class Browser(Gtk.Box):
         self.phone = Gtk.ToggleButton(icon_name="phone-symbolic", tooltip_text="Phone Mode (mobile page layout)", css_classes=["flat"])
         self.phone.connect("toggled", lambda b: self.set_phone(b.get_active()))
         bar.append(self.phone)
-        self.tool(bar, "applications-engineering-symbolic", "Developer Tools", self.devtools)
+        self.tool(bar, "cmux-devtools-symbolic", "Developer Tools", self.devtools)
         self.append(bar)
         if WebKit is None:
             bar.set_sensitive(False)

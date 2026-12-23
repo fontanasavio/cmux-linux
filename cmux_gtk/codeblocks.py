@@ -12,6 +12,8 @@ import re
 TAIL_BYTES = 8 * 1024 * 1024  # a transcript can pass 70 MB; the last answer is at its end, and this runs on the UI thread
 
 FENCE = re.compile(r"^([ \t]*)(`{3,}|~{3,})[ \t]*([\w+#.-]*)[^\n]*\n(.*?)\n?[ \t]*\2[ \t]*$", re.M | re.S)
+INLINE = re.compile(r"(?<!`)`([^`\n]+)`(?!`)")
+URL = re.compile(r"https?://[^\s<>\"'`\[\]()]*[^\s<>\"'`\[\]().,;:!?*_]")
 
 
 def state_dir():
@@ -70,12 +72,27 @@ def last_answer(path):
     return "\n\n".join(texts)
 
 
+def _block(m):
+    indent, code = m.group(1), m.group(4)
+    if indent:
+        code = "\n".join(line[len(indent):] if line.startswith(indent) else line.lstrip() for line in code.split("\n"))
+    return m.group(3), code
+
+
 def blocks(text):
     """[(language, code)] for each fenced block, indentation of the fence removed, in order."""
+    return [_block(m) for m in FENCE.finditer(text)]
+
+
+def snippets(text):
+    """[(title, value)] of what a person copies from an answer: the code blocks, then the links, then the `inline code`
+    (commands, paths, names) outside those blocks. Each value once."""
     found = []
-    for m in FENCE.finditer(text):
-        indent, code = m.group(1), m.group(4)
-        if indent:
-            code = "\n".join(line[len(indent):] if line.startswith(indent) else line.lstrip() for line in code.split("\n"))
-        found.append((m.group(3), code))
-    return found
+    for lang, code in blocks(text):
+        lines = code.count("\n") + 1
+        found.append((f"{lang or 'code'} · {lines} line{'s' if lines != 1 else ''}", code))
+    prose = FENCE.sub("\n", text)
+    found += [("link", url) for url in URL.findall(prose)]
+    found += [("inline", value.strip()) for value in INLINE.findall(prose) if value.strip()]
+    seen = set()
+    return [(title, value) for title, value in found if value and not (value in seen or seen.add(value))]

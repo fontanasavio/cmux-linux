@@ -1,5 +1,5 @@
 """A split leaf as the Mac app draws it: a tab bar with new-terminal, new-browser and split buttons over the visible surface."""
-from gi.repository import Adw, Gdk, GObject, Gtk, Pango
+from gi.repository import Adw, Gdk, GLib, GObject, Gtk, Pango
 
 from .conn import current_tab, unread
 
@@ -14,6 +14,20 @@ def detach(widget):
         parent.set_child(None)
     else:
         parent.remove(widget)
+
+
+def open_on(popover, anchor):
+    """Parent a popover to `anchor` for one showing. A refresh can drop the anchor (a tab, a task card) while the popover
+    is open; GTK then finalizes a widget that still has a child, so it is unparented when the anchor goes."""
+    popover.set_parent(anchor)
+    gone = anchor.connect("unrealize", lambda *_: popover.unparent())
+
+    def unparent():
+        if anchor.handler_is_connected(gone):
+            anchor.disconnect(gone)
+        popover.unparent()
+        return GLib.SOURCE_REMOVE
+    popover.connect("closed", lambda _p: GLib.idle_add(unparent))
 
 
 def payload(kind, session, ident):
@@ -102,6 +116,10 @@ class PaneView(Gtk.Box):
         bar = Gtk.Box(css_classes=["cmux-tabbar"])
         bar.append(Gtk.ScrolledWindow(child=self.tabs, hexpand=True, vscrollbar_policy=Gtk.PolicyType.NEVER,
                                       hscrollbar_policy=Gtk.PolicyType.EXTERNAL))
+        copy = Gtk.Button(icon_name="edit-copy-symbolic", tooltip_text="Copy commands, links and code from the answer",
+                          css_classes=["flat", "tabbar-button"], focus_on_click=False)
+        copy.connect("clicked", lambda button: win.copy_menu(pane_id, button))
+        bar.append(copy)
         for icon, tip, fn in (("cmux-terminal-new-symbolic", "New Terminal Tab", lambda: win.new_tab(pane_id)),
                               ("cmux-browser-new-symbolic", "New Browser Tab", lambda: win.new_browser_tab(pane_id)),
                               ("cmux-split-right-symbolic", "Split Right", lambda: win.split(pane_id, "right")),

@@ -9,6 +9,7 @@ import shutil
 from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 
 from .metadata import git_info
+from .panes import open_on
 
 LIMIT = 500  # matches shown; the search stops there
 RG_EXCLUDES = ["!.git/**", "!**/.git/**", "!node_modules/**", "!**/node_modules/**", "!dist/**", "!**/dist/**",
@@ -155,6 +156,5 @@ class SearchPanel(Gtk.Box):
             button.connect("clicked", lambda _b, fn=fn: (menu.popdown(), fn()))
             box.append(button)
         menu.set_child(box)
-        menu.set_parent(row)
-        menu.connect("closed", lambda p: GLib.idle_add(p.unparent))
+        open_on(menu, row)
         menu.popup()

@@ -71,7 +71,7 @@ ACTIONS = [
     # Terminal
     ("clear-scrollback", "Clear Scrollback", ["<Ctrl><Shift>k"]),
     ("copy", "Copy", ["<Ctrl><Shift>c"]),
-    ("copy-code", "Copy Code from the Agent's Last Answer…", ["<Ctrl><Shift>y"]),
+    ("copy-code", "Copy from the Agent's Last Answer…", ["<Ctrl><Shift>y"]),
     ("copy-answer", "Copy the Agent's Last Answer", ["<Ctrl><Shift><Alt>y"]),
     ("copy-screen", "Copy Visible Screen", ["<Ctrl><Shift><Alt>c"]),
     ("copy-scrollback", "Copy Whole Scrollback", ["<Ctrl><Shift><Alt>a"]),

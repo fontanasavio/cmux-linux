@@ -2,6 +2,7 @@
 
 Run: CMUX_TUI_BIN=../../target/debug/cmux-tui python3 -m unittest test_cmux_gtk
 """
+import glob
 import base64
 import json
 import os
@@ -376,6 +377,15 @@ class HelperTest(unittest.TestCase):
         self.assertEqual(codeblocks.blocks(text), [("bash", "ls -la"), ("sql", "SELECT 1;")])
         self.assertEqual(codeblocks.blocks("no code here"), [])
 
+    def test_the_copy_list_has_blocks_links_and_inline_commands(self):
+        from cmux_gtk import codeblocks
+        text = ("Abra http://127.0.0.1:8765: e rode `python3 -m http.server -d /a b/site`.\n\n"
+                "```bash\ncurl http://inside-the-block\n```\n(veja [docs](https://example.com/a_b).) `http://127.0.0.1:8765`")
+        self.assertEqual(codeblocks.snippets(text), [
+            ("bash · 1 line", "curl http://inside-the-block"), ("link", "http://127.0.0.1:8765"),
+            ("link", "https://example.com/a_b"), ("inline", "python3 -m http.server -d /a b/site")])
+        self.assertEqual(codeblocks.snippets(""), [])
+
         def line(kind, content, **extra):
             return json.dumps({"type": kind, "message": {"content": content}, **extra})
         path = os.path.join(tempfile.mkdtemp(prefix="cmux-gtk-transcript-"), "s.jsonl")
@@ -418,14 +428,13 @@ class HelperTest(unittest.TestCase):
         self.assertTrue(merge_disk(mine, base, disk))
         self.assertEqual(sorted(e["id"] for e in mine["k"]["log"]), ["a", "b", "c"])
 
-    def test_the_tab_bar_icons_ship_with_the_package(self):
+    def test_every_cmux_icon_named_in_the_code_ships_with_the_package(self):
         import cmux_gtk
-        names = ("cmux-terminal-new", "cmux-browser-new", "cmux-split-right", "cmux-split-down")
-        folder = os.path.join(os.path.dirname(cmux_gtk.__file__), "icons", "hicolor", "scalable", "actions")
-        for name in names:
-            path = os.path.join(folder, f"{name}-symbolic.svg")
-            self.assertTrue(os.path.isfile(path), path)
-            self.assertIn(f'"{name}-symbolic"', open(os.path.join(os.path.dirname(cmux_gtk.__file__), "panes.py")).read())
+        package = os.path.dirname(cmux_gtk.__file__)
+        code = "".join(open(p, encoding="utf-8").read() for p in glob.glob(os.path.join(package, "*.py")))
+        named = set(re.findall(r'"(cmux-[a-z-]+-symbolic)"', code))
+        shipped = {os.path.basename(p)[:-4] for p in glob.glob(os.path.join(package, "icons", "hicolor", "scalable", "actions", "*.svg"))}
+        self.assertEqual(named, shipped)
 
     def test_plain_click_leaves_one_selected_workspace(self):
         """A clicked card stayed selected after switching: the one-click MULTIPLE ListBox adds rows to the selection."""
@@ -531,7 +540,7 @@ class HelperTest(unittest.TestCase):
                 unittest.mock.patch.dict(os.environ, {"CMUX_TUI_BIN": "/bin/true", "VTE_VERSION": "8400"}):
             app.start_server("s", "/nonexistent.sock", lambda: None)
         launcher.unsetenv.assert_called_once_with("VTE_VERSION")
-        self.assertEqual(launcher.spawnv.call_args[0][0], ["/bin/true", "server", "start", "--session", "s"])
+        self.assertEqual(launcher.spawnv.call_args[0][0][-5:], ["/bin/true", "server", "start", "--session", "s"])
 
     def test_claude_code_hears_about_the_tasks_board_only_in_a_cmux_terminal(self):
         import json
@@ -2023,6 +2032,106 @@ class RecoverBoardTest(unittest.TestCase):
         family = re.compile(r"(workspace|tab)-\d|(focus|resize)-(left|right|up|down)")  # dispatched by run_action itself
         missing = [n for n, _l, _a in ACTIONS if not family.fullmatch(n) and not hasattr(Window, "act_" + n.replace("-", "_"))]
         self.assertEqual(missing, [])
+
+
+class ServerScopeTest(unittest.TestCase):
+    """The server must not share the app's systemd scope, where one terminal out of memory ends everything."""
+
+    class Launcher:
+        def __init__(self, ok):
+            self.argvs, self.ok = [], ok
+
+        def spawnv(self, argv):
+            self.argvs.append(argv)
+            launcher = self
+
+            class Process:
+                def wait_async(self, _cancel, done):
+                    done(self, None)
+
+                def wait_finish(self, _result):
+                    pass
+
+                def get_successful(self):
+                    return launcher.ok
+            return Process()
+
+    def spawn(self, ok):
+        from unittest import mock
+
+        from cmux_gtk import app
+        launcher = self.Launcher(ok)
+        with mock.patch.object(app.shutil, "which", return_value="/usr/bin/systemd-run"), \
+                mock.patch.object(app.os.path, "isdir", return_value=True), mock.patch.object(app, "reachable", return_value=False):
+            app.spawn_server(launcher, ["cmux-tui", "server"], "/nowhere.sock")
+        return launcher.argvs
+
+    def test_server_gets_its_own_scope(self):
+        argvs = self.spawn(ok=True)
+        self.assertEqual(len(argvs), 1)
+        self.assertIn("--property=OOMPolicy=continue", argvs[0])
+        self.assertEqual(argvs[0][-3:], ["--", "cmux-tui", "server"])
+
+    def test_server_still_starts_when_the_scope_is_refused(self):
+        self.assertEqual(self.spawn(ok=False)[-1], ["cmux-tui", "server"])
+
+
+class PopoverAnchorTest(unittest.TestCase):
+    """A tab or card rebuilt while its popover is open was finalized with the popover still parented to it."""
+
+    def test_the_popover_is_unparented_when_its_anchor_goes(self):
+        import gi
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from gi.repository import Gtk
+
+        from cmux_gtk.panes import open_on
+        if not Gtk.init_check():
+            self.skipTest("needs a display")
+        window, anchor, popover = Gtk.Window(), Gtk.Button(), Gtk.Popover()
+        self.addCleanup(window.destroy)
+        window.set_child(anchor)
+        window.realize()  # never shown; in the app the anchor is on screen, so realized
+        anchor.realize()
+        open_on(popover, anchor)
+        self.assertIs(popover.get_parent(), anchor)
+        window.set_child(None)
+        self.assertIsNone(popover.get_parent())
+
+
+class CopyMenuTest(unittest.TestCase):
+    """The Copy button of a pane: one row per thing to copy, and a click copies exactly that."""
+
+    def test_a_row_copies_its_whole_value(self):
+        import gi
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from types import SimpleNamespace
+
+        from gi.repository import Gtk
+
+        from cmux_gtk.window import Window
+        if not Gtk.init_check():
+            self.skipTest("needs a display")
+        host, anchor, copied = Gtk.Window(), Gtk.Button(), []
+        self.addCleanup(host.destroy)
+        host.set_child(anchor)
+        command = "python3 -m http.server 8765 --bind 127.0.0.1 -d /a/very/long/folder/name/that/the/screen/cuts/site"
+        fake = SimpleNamespace(pane_data=lambda _pane: {"tabs": [{"kind": "pty", "surface": 1}], "active_tab": 0},
+                               copy_choices=lambda _tab: [("inline", command)], toast=self.fail,
+                               put_on_clipboard=lambda value, what: copied.append((what, value)))
+        Window.copy_menu(fake, 7, anchor)
+        popover = next(w for w in self.children(anchor) if isinstance(w, Gtk.Popover))
+        self.addCleanup(popover.unparent)
+        next(w for w in self.children(popover) if isinstance(w, Gtk.Button)).emit("clicked")
+        self.assertEqual(copied, [("inline", command)])
+
+    def children(self, widget):
+        child = widget.get_first_child()
+        while child is not None:
+            yield child
+            yield from self.children(child)
+            child = child.get_next_sibling()
 
 
 class BrowserHelpersTest(unittest.TestCase):

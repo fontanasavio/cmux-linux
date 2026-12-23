@@ -34,6 +34,22 @@ def server_exe():
     return os.environ.get("CMUX_TUI_BIN") or shutil.which("cmux-tui") or next((p for p in candidates if os.access(p, os.X_OK)), None)
 
 
+def spawn_server(launcher, argv, path):
+    """Run the server in its own systemd scope with OOMPolicy=continue. Left in the app's scope (where OOMPolicy is
+    stop), one program in one terminal running out of memory makes systemd kill the window, the server and every terminal."""
+    systemd = shutil.which("systemd-run")
+    if not systemd or not os.path.isdir(os.path.join(GLib.get_user_runtime_dir(), "systemd")):
+        return launcher.spawnv(argv)
+
+    def exited(process, result):
+        process.wait_finish(result)
+        if not process.get_successful() and not reachable(path):  # no scope (systemd older than 253): run it directly
+            launcher.spawnv(argv)
+
+    launcher.spawnv([systemd, "--user", "--scope", "--collect", "--quiet", "--property=OOMPolicy=continue",
+                     "--description=cmux-tui server and its terminals", "--", *argv]).wait_async(None, exited)
+
+
 def start_server(session, path, ready):
     """Start `cmux-tui server start` when the session socket is missing, then call ready()."""
     if reachable(path):
@@ -47,7 +63,7 @@ def start_server(session, path, ready):
         # The server's terminals are Ghostty's, not VTE's. A VTE_VERSION inherited from a launch in GNOME Terminal makes
         # /etc/profile.d/vte-2.91.sh write its own PS0 before Ghostty's, and together they print "__ghostty_preexec_hook; }".
         launcher.unsetenv("VTE_VERSION")
-        launcher.spawnv([exe, "server", "start", "--session", session])
+        spawn_server(launcher, [exe, "server", "start", "--session", session], path)
     except GLib.Error as e:
         print(f"cmux: cannot start {exe}: {e.message}", file=sys.stderr)
         return ready()  # the window reports the missing session
@@ -225,6 +241,9 @@ class App(Adw.Application):
 
     def quit(self):
         self.remember()
+        for win in self.windows():  # Quit does not send close-request
+            win.flush_pending_state()
+            win.save_geometry()
         if self.feed:
             self.feed.stop()
         super().quit()

@@ -1,6 +1,8 @@
 """Files: the workspace's repository (or directory) as a tree in the right sidebar, like the Mac app's file explorer."""
 from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 
+from .panes import open_on
+
 IGNORED = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", "target", ".cache", ".mypy_cache", ".ruff_cache"}
 ATTRS = "standard::name,standard::display-name,standard::type,standard::symbolic-icon"
 
@@ -99,6 +101,5 @@ class FilesPanel(Gtk.Box):
             button.connect("clicked", lambda _b, fn=fn: (popover.popdown(), fn()))
             box.append(button)
         popover.set_child(box)
-        popover.set_parent(picked)
-        popover.connect("closed", lambda p: GLib.idle_add(p.unparent))
+        open_on(popover, picked)
         popover.popup()

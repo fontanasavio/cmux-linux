@@ -27,7 +27,7 @@ from .notifications import NotificationCenter, NotificationsPopover, ago, play_s
 from .palette import BUILTINS, CommandPalette, custom_actions, custom_commands, group_config, user_config
 from .screens import ScreenView, ancestors, layout_shape, leaves, splits  # noqa: F401  (tests import these here)
 from .search import SearchPanel
-from .panes import detach, parse_payload
+from .panes import detach, open_on, parse_payload
 from .settings import SettingsDialog, accel_label
 from .sidebar import COLORS, WorkspaceRow, short_path
 from .store import locked, merge_disk, state_file
@@ -80,8 +80,10 @@ def locate(tree, surface):
 
 class Window(Adw.ApplicationWindow):
     def __init__(self, app, session, path):
-        super().__init__(application=app, title="cmux", default_width=1320, default_height=840)
+        super().__init__(application=app, title="cmux", default_width=max(app.settings["window_width"], 600),
+                         default_height=max(app.settings["window_height"], 400))
         self.app, self.session, self.path, self.settings = app, session, path, app.settings
+        self.geometry_timer = 0
         self.state = state_file(session)
         self.state_base = copy.deepcopy(self.state["workspaces"])  # what the disk held when this window last looked
         self.state_reload = self.state_save_pending = 0
@@ -105,6 +107,11 @@ class Window(Adw.ApplicationWindow):
         self.terminal_menu = self.make_terminal_menu()
         self.install_actions()
         self.build()
+        self.side.set_visible(self.settings["sidebar_visible"])
+        if self.settings["window_maximized"]:
+            self.maximize()
+        for prop in ("default-width", "default-height", "maximized"):
+            self.connect(f"notify::{prop}", self.on_geometry_changed)
         self.connect("close-request", self.on_close_request)
         self.connect("notify::is-active", lambda *_: self.is_active() and self.focused is not None and self.mark_seen(self.focused))
         self.open_connection()
@@ -124,7 +131,7 @@ class Window(Adw.ApplicationWindow):
         bell = Gtk.Overlay(child=self.bell)
         bell.add_overlay(self.bell_badge)
         side_header.pack_start(bell)
-        side_header.pack_start(icon_button("checkbox-checked-symbolic", "Tasks", "win.show-tasks"))
+        side_header.pack_start(icon_button("cmux-tasks-symbolic", "Tasks", "win.show-tasks"))
         side_header.pack_start(icon_button("list-add-symbolic", "New Workspace", "win.new-workspace"))
         side_header.pack_start(icon_button("go-previous-symbolic", "Back", "win.back"))
         side_header.pack_start(icon_button("go-next-symbolic", "Forward", "win.forward"))
@@ -203,7 +210,7 @@ class Window(Adw.ApplicationWindow):
         self.tasks_pin.connect("toggled", self.on_tasks_pin)
         tasks_header.append(self.tasks_pin)
         tasks_header.append(Gtk.Box(hexpand=True))
-        as_columns = Gtk.ToggleButton(icon_name="view-grid-symbolic", tooltip_text="Columns", focus_on_click=False,
+        as_columns = Gtk.ToggleButton(icon_name="cmux-board-symbolic", tooltip_text="Columns", focus_on_click=False,
                                       active=self.settings.get("tasks_view") != "list")
         as_list = Gtk.ToggleButton(icon_name="view-list-symbolic", tooltip_text="List", focus_on_click=False, group=as_columns,
                                    active=self.settings.get("tasks_view") == "list")
@@ -242,7 +249,7 @@ class Window(Adw.ApplicationWindow):
 
     def make_terminal_menu(self):
         menu = Gio.Menu()
-        for section in ((("Copy", "win.copy"), ("Paste", "win.paste")),
+        for section in ((("Copy", "win.copy"), ("Copy from Answer…", "win.copy-code"), ("Paste", "win.paste")),
                         (("Split Right", "win.split-right"), ("Split Down", "win.split-down"), ("Open Browser in Split", "win.new-browser")),
                         (("Find…", "win.find"), ("Clear Scrollback", "win.clear-scrollback"), ("Rename Tab…", "win.rename-tab"))):
             part = Gio.Menu()
@@ -1096,12 +1103,11 @@ class Window(Adw.ApplicationWindow):
 
     def popup_menu(self, widget, menu, x, y):
         popover = Gtk.PopoverMenu.new_from_model(menu)
-        popover.set_parent(widget)
+        open_on(popover, widget)
         rect = Gdk.Rectangle()
         rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
         popover.set_pointing_to(rect)
         popover.set_has_arrow(False)
-        popover.connect("closed", lambda p: GLib.idle_add(p.unparent))
         popover.popup()
 
     def prompt(self, anchor, text, placeholder, on_done):
@@ -1109,9 +1115,8 @@ class Window(Adw.ApplicationWindow):
             anchor = self.title_widget
         entry = Gtk.Entry(text=text, placeholder_text=placeholder, width_chars=28)
         popover = Gtk.Popover(child=entry)
-        popover.set_parent(anchor)
+        open_on(popover, anchor)
         entry.connect("activate", lambda e: (on_done(e.get_text()), popover.popdown()))
-        popover.connect("closed", lambda p: GLib.idle_add(p.unparent))
 
         def show():  # next idle: opened from a context menu, the menu is still mapped and Wayland refuses a second grab
             popover.popup()
@@ -2026,6 +2031,29 @@ class Window(Adw.ApplicationWindow):
 
     def act_toggle_sidebar(self):
         self.side.set_visible(not self.side.get_visible())
+        self.on_geometry_changed()
+
+    def on_geometry_changed(self, *_):
+        """Saved a moment after the change, so it is kept even when the app is killed rather than closed."""
+        if self.geometry_timer:
+            GLib.source_remove(self.geometry_timer)
+        self.geometry_timer = GLib.timeout_add(500, self.on_geometry_timer)
+
+    def on_geometry_timer(self):
+        self.geometry_timer = 0
+        return self.save_geometry()
+
+    def save_geometry(self):
+        if self.geometry_timer:
+            GLib.source_remove(self.geometry_timer)
+            self.geometry_timer = 0
+        width, height = self.get_default_size()  # GTK keeps the unmaximized size here
+        now = {"window_width": width, "window_height": height, "window_maximized": self.is_maximized(),
+               "sidebar_visible": self.side.get_visible()}
+        if any(self.settings.get(key) != value for key, value in now.items()):
+            self.settings.update(now)
+            self.settings.save()
+        return GLib.SOURCE_REMOVE
 
     def on_sidebar_resized(self, paned, _pspec):
         if self.side.get_visible() and paned.get_position() != self.settings["sidebar_width"]:
@@ -2201,11 +2229,15 @@ class Window(Adw.ApplicationWindow):
         lines = text.count("\n") + 1
         self.toast(f"Copied {lines} line{'s' if lines != 1 else ''}")
 
+    def answer_of(self, tab):
+        """The last answer of the agent in `tab` as it wrote it (Claude Code's transcript), or "" when there is none."""
+        path = codeblocks.transcript_for(self.terminal_ids(tab), self.meta.cwd.get(tab["surface"]))
+        return (path and codeblocks.last_answer(path)) or ""
+
     def last_answer(self):
-        """The focused terminal's agent's last answer as it wrote it (Claude Code's transcript), or None with a toast."""
+        """The focused terminal's agent's last answer, or "" with a toast."""
         tab = focused_tab(self.active_ws()) if self.active_ws() else None
-        path = tab and codeblocks.transcript_for(self.terminal_ids(tab), self.meta.cwd.get(tab["surface"]))
-        text = path and codeblocks.last_answer(path)
+        text = self.answer_of(tab) if tab else ""
         if not text:
             self.toast("No Claude Code answer found for this terminal")
         return text
@@ -2213,7 +2245,7 @@ class Window(Adw.ApplicationWindow):
     def put_on_clipboard(self, text, what):
         self.get_clipboard().set(text)
         lines = text.count("\n") + 1
-        self.toast(f"Copied {what} ({lines} line{'s' if lines != 1 else ''})")
+        self.toast(f"Copied: {what} ({lines} line{'s' if lines != 1 else ''})")
 
     def act_copy_answer(self):
         text = self.last_answer()
@@ -2221,33 +2253,48 @@ class Window(Adw.ApplicationWindow):
             self.put_on_clipboard(text, "the last answer")
 
     def act_copy_code(self):
-        """The code blocks of the agent's last answer: one is copied at once, several are listed to pick from."""
-        text = self.last_answer()
-        found = text and codeblocks.blocks(text)
-        if text and not found:
-            return self.toast("The last answer has no code blocks")
-        if not found:
+        self.copy_menu(self.target_pane(), self.content)
+
+    def copy_choices(self, tab):
+        """[(title, value)] offered for a terminal tab. The agent's answer comes from its transcript, so a command that
+        the screen cuts or wraps is copied whole; the screen itself covers a terminal without an agent."""
+        answer = self.answer_of(tab)
+        choices = codeblocks.snippets(answer)
+        if answer:
+            choices.append(("whole answer", answer))
+        widget = self.surfaces.get(tab["surface"])
+        screen = widget.text(False) if isinstance(widget, Term) else ""
+        if screen:
+            choices.append(("visible screen", screen))
+        return choices
+
+    def copy_menu(self, pane_id, anchor):
+        """The list behind the Copy button of a pane: one click on a row copies it."""
+        tab = current_tab(self.pane_data(pane_id))
+        if not tab:
             return
-        if len(found) == 1:
-            return self.put_on_clipboard(found[0][1], f"the {found[0][0] or 'code'} block")
-        popover = Gtk.Popover(autohide=True)
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, margin_top=6, margin_bottom=6, margin_start=6, margin_end=6)
-        box.append(Gtk.Label(label="Copy which block?", xalign=0, css_classes=["heading"], margin_bottom=4))
-        choices = [(f"{lang or 'code'} · {code.count(chr(10)) + 1} lines", code.strip().split("\n")[0], code, f"the {lang or 'code'} block")
-                   for lang, code in found]
-        choices.append((f"All {len(found)} blocks", "", "\n\n".join(code for _l, code in found), "all the blocks"))
-        for title, preview, code, what in choices:
+        if tab["kind"] == "browser":
+            url = self.state["browser_urls"].get(tab.get("tab_resource_id")) or tab.get("url")
+            return url and self.put_on_clipboard(url, "the address")
+        choices = self.copy_choices(tab)
+        if not choices:
+            return self.toast("Nothing to copy yet")
+        popover = Gtk.Popover()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        for title, value in choices:
             inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
-            inner.append(Gtk.Label(label=title, xalign=0))
-            if preview:
-                inner.append(Gtk.Label(label=preview, xalign=0, max_width_chars=48, ellipsize=Pango.EllipsizeMode.END,
-                                       css_classes=["dim-label", "caption", "monospace"]))
-            button = Gtk.Button(child=inner, css_classes=["flat"])
-            button.connect("clicked", lambda _b, code=code, what=what: (popover.popdown(), self.put_on_clipboard(code, what)))
+            inner.append(Gtk.Label(label=title, xalign=0, css_classes=["dim-label", "caption"]))
+            if title not in ("whole answer", "visible screen"):
+                preview = "\n".join(value.strip().split("\n")[:3])
+                inner.append(Gtk.Label(label=preview, xalign=0, width_chars=52, max_width_chars=52,
+                                       ellipsize=Pango.EllipsizeMode.END, css_classes=["monospace"]))
+            button = Gtk.Button(child=inner, css_classes=["flat"], tooltip_text="Copy")
+            button.connect("clicked", lambda _b, title=title, value=value: (
+                popover.popdown(), self.put_on_clipboard(value, title)))
             box.append(button)
-        popover.set_child(box)
-        popover.set_parent(self.content)
-        popover.connect("closed", lambda p: GLib.idle_add(p.unparent))
+        popover.set_child(Gtk.ScrolledWindow(child=box, hscrollbar_policy=Gtk.PolicyType.NEVER, max_content_height=440,
+                                             propagate_natural_height=True, propagate_natural_width=True))
+        open_on(popover, anchor)
         popover.popup()
 
     def act_copy_screen(self):
@@ -2429,6 +2476,7 @@ class Window(Adw.ApplicationWindow):
 
     def on_close_request(self, _window):
         self.flush_pending_state()
+        self.save_geometry()
         self.closed = True
         self.state_monitor.cancel()
         if self.ctl:

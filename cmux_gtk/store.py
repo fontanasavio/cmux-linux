@@ -31,6 +31,12 @@ SETTINGS_DEFAULTS = {
     "shortcuts": {},  # action name -> list of GTK accelerators, overriding actions.ACTIONS
     "sidebar_width": 260,
     "right_width": 420,
+    # The window comes back as it was left. A different size on reopen would resize every terminal, and full-screen
+    # programs redraw over their own history.
+    "window_width": 1320,
+    "window_height": 840,
+    "window_maximized": False,
+    "sidebar_visible": True,
     "tasks_pinned": False,  # the Tasks panel keeps its width: its divider cannot be dragged
     "tasks_view": "columns",  # or "list"
     "trusted_docks": {},  # project dock.json path -> sha256 of the content the person trusted
