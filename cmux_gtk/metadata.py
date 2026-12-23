@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import threading
 import time
 
 from gi.repository import Gio, GLib
@@ -108,14 +109,21 @@ class Metadata:
     def on_listeners(self, msg):
         if not msg.get("ok") or self.win.tree is None:
             return
-        listeners, kids = parse_listeners(msg["data"].get("stdout", "")), process_children()
-        ports = {}
-        for ws in self.win.tree["workspaces"]:
-            roots = [self.pid[t["surface"]] for _p, t in tabs_of(ws) if self.pid.get(t["surface"])]
-            ports[ws["id"]] = sorted({p for pid in descendants(roots, kids) for p in listeners.get(pid, ())})
-        if ports != self.ports:
+        roots = {ws["id"]: [self.pid[t["surface"]] for _p, t in tabs_of(ws) if self.pid.get(t["surface"])]
+                 for ws in self.win.tree["workspaces"]}
+        # Reading every /proc/*/stat takes long enough to drop a frame, so it happens off the UI thread.
+        threading.Thread(target=self.scan_ports, args=(parse_listeners(msg["data"].get("stdout", "")), roots), daemon=True).start()
+
+    def scan_ports(self, listeners, roots):
+        kids = process_children()
+        ports = {ws: sorted({p for pid in descendants(pids, kids) for p in listeners.get(pid, ())}) for ws, pids in roots.items()}
+        GLib.idle_add(self.on_ports, ports)
+
+    def on_ports(self, ports):
+        if not self.win.closed and ports != self.ports:
             self.ports = ports
             self.win.queue_sidebar()
+        return GLib.SOURCE_REMOVE
 
     def fetch_pr(self, root, branch):
         if branch.startswith("-"):  # read from .git/HEAD, so it must never turn into a gh option
