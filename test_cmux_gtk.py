@@ -2164,6 +2164,33 @@ class TitleChangeTest(unittest.TestCase):
         self.assertEqual(drawn, ["sidebar"])  # the Feed is not rebuilt, so what is typed in a request stays
 
 
+class PortScanTest(unittest.TestCase):
+    """Finding which workspace owns a listening port reads all of /proc: never on the UI thread."""
+
+    def test_ports_are_found_off_the_ui_thread(self):
+        import threading
+        from types import SimpleNamespace
+
+        from cmux_gtk import metadata
+        redraws, posted, done, scanned_on = [], [], threading.Event(), []
+        tree = {"workspaces": [{"id": 3, "screens": [{"panes": [{"tabs": [{"surface": 1}]}]}]}]}
+        win = SimpleNamespace(tree=tree, closed=False, queue_sidebar=lambda: redraws.append(1))
+        meta = SimpleNamespace(win=win, pid={1: 100}, ports={})
+        meta.scan_ports = lambda *a: metadata.Metadata.scan_ports(meta, *a)
+        meta.on_ports = lambda ports: metadata.Metadata.on_ports(meta, ports)
+        reply = {"ok": True, "data": {"stdout": 'LISTEN 0 512 127.0.0.1:3000 0.0.0.0:* users:(("node",pid=101,fd=22))'}}
+        children = lambda: scanned_on.append(threading.current_thread()) or {100: [101]}
+        with unittest.mock.patch.object(metadata, "process_children", children), \
+                unittest.mock.patch.object(GLib, "idle_add", lambda *call: (posted.append(call), done.set())):
+            metadata.Metadata.on_listeners(meta, reply)
+            self.assertTrue(done.wait(5))
+        self.assertIsNot(scanned_on[0], threading.main_thread())
+        self.assertEqual(redraws, [])  # nothing is touched until the main loop runs the result
+        posted[0][0](*posted[0][1:])
+        self.assertEqual(meta.ports, {3: [3000]})
+        self.assertEqual(redraws, [1])
+
+
 class BrowserHelpersTest(unittest.TestCase):
     def test_popups_only_open_web_pages(self):
         from cmux_gtk import browser
