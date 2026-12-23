@@ -2134,6 +2134,36 @@ class CopyMenuTest(unittest.TestCase):
             child = child.get_next_sibling()
 
 
+class TitleChangeTest(unittest.TestCase):
+    """A working agent renames its terminal many times a second: that must not rebuild the panes or the Feed."""
+
+    def test_a_new_title_redraws_titles_and_nothing_else(self):
+        from types import SimpleNamespace
+
+        from cmux_gtk.window import Window
+        labels, drawn, mode = {}, [], ["files"]
+        button = SimpleNamespace(retitle=lambda title: labels.update({1: title}))
+        tree = {"workspaces": [{"id": 1, "screens": [{"panes": [{"tabs": [{"surface": 1}]}]}]}]}
+        fake = SimpleNamespace(
+            tree=tree, closed=False, titles={}, titles_queued=False, connected=lambda: True,
+            main=SimpleNamespace(views={7: SimpleNamespace(buttons={1: button})}), dock=SimpleNamespace(views={}),
+            tab_title=lambda tab: fake.titles[tab["surface"]], render_sidebar=lambda: drawn.append("sidebar"),
+            right_mode=lambda: mode[0], on_right_mode=lambda: drawn.append(mode[0]), queue_render=lambda: self.fail("full redraw"))
+        fake._titles_idle = lambda: Window._titles_idle(fake)
+        fake.queue_titles = lambda: Window.queue_titles(fake)
+        with unittest.mock.patch.object(GLib, "idle_add") as idle:
+            Window.on_event(fake, {"event": "title-changed", "surface": 1, "title": "first"})
+            Window.on_event(fake, {"event": "title-changed", "surface": 1, "title": "second"})
+        self.assertEqual(idle.call_count, 1)  # a burst costs one redraw
+        idle.call_args.args[0]()
+        self.assertEqual(labels, {1: "second"})
+        self.assertEqual(drawn, ["sidebar", "files"])
+        self.assertFalse(fake.titles_queued)
+        mode[0], drawn[:] = "feed", []
+        Window._titles_idle(fake)
+        self.assertEqual(drawn, ["sidebar"])  # the Feed is not rebuilt, so what is typed in a request stays
+
+
 class BrowserHelpersTest(unittest.TestCase):
     def test_popups_only_open_web_pages(self):
         from cmux_gtk import browser

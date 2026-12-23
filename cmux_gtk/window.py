@@ -96,7 +96,7 @@ class Window(Adw.ApplicationWindow):
         self.agent_since, self.stuck_warned = {}, set()  # surface -> when its agent state last changed; surfaces already warned about
         self.tree = self.ctl = self.active_pane = self.focused = self.focus_target = self.window_dock = None
         self.dock_fixes = 0
-        self.closed = self.refresh_pending = self.refresh_dirty = self.render_queued = self.sidebar_queued = False
+        self.closed = self.refresh_pending = self.refresh_dirty = self.render_queued = self.sidebar_queued = self.titles_queued = False
         self.history, self.history_pos, self.navigating = [], -1, None
         self.reordering, self.after_connect, self.ephemeral, self.proxies = False, [], set(), {}
         self.notifications = NotificationCenter(self)
@@ -338,7 +338,7 @@ class Window(Adw.ApplicationWindow):
         kind = ev["event"]
         if kind == "title-changed":
             self.titles[ev["surface"]] = ev["title"]
-            self.queue_render()
+            self.queue_titles()
         elif kind == "agent-changed":
             self.set_agent(ev["surface"], ev["state"])
             self.queue_render()
@@ -444,6 +444,28 @@ class Window(Adw.ApplicationWindow):
         self.sidebar_queued = False
         if self.tree is not None and not self.closed:
             self.render_sidebar()
+        return GLib.SOURCE_REMOVE
+
+    def queue_titles(self):
+        """A terminal or page renamed itself, which a working agent's spinner does many times a second: redraw what
+        shows a title, never the panes or the Feed, whose rebuild drops what is being typed in a request."""
+        if not self.titles_queued:
+            self.titles_queued = True
+            GLib.idle_add(self._titles_idle)
+
+    def _titles_idle(self):
+        self.titles_queued = False
+        if self.tree is None or self.closed or not self.connected():
+            return GLib.SOURCE_REMOVE
+        self.render_sidebar()  # the cards, the header and the window title
+        workspaces = self.tree["workspaces"] + self.tree.get("hidden", [])
+        tabs = {tab["surface"]: tab for ws in workspaces for _pane, tab in tabs_of(ws)}
+        for view in (*self.main.views.values(), *self.dock.views.values()):
+            for surface, button in view.buttons.items():
+                if surface in tabs:
+                    button.retitle(self.tab_title(tabs[surface]))
+        if self.right_mode() in ("files", "kanban"):  # files follows `cd`; the board is headed by the workspace title
+            self.on_right_mode()
         return GLib.SOURCE_REMOVE
 
     def render(self):
@@ -993,7 +1015,7 @@ class Window(Adw.ApplicationWindow):
         self.push_history()
 
     def on_tab_title(self, _surface):
-        self.queue_render()
+        self.queue_titles()
 
     def mark_seen(self, surface):
         if not self.is_active() or not self.connected():
