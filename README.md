@@ -462,7 +462,8 @@ CMUX_TUI_BIN=.build/cmux/cmux-tui/target/release/cmux-tui python3 -m unittest te
 
 The end-to-end tests start their own server in a temporary directory and never touch your sessions.
 
-Issues and pull requests are welcome. Please run the tests before opening a pull request.
+Every change goes through a temporary branch and a pull request, merged into `main` only after it is tested and
+approved: see [CONTRIBUTING.md](CONTRIBUTING.md). Issues and pull requests are welcome.
 
 ## License
 
