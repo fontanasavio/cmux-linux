@@ -919,8 +919,7 @@ class Window(Adw.ApplicationWindow):
             return GLib.SOURCE_REMOVE
         if self.agent_since and self.connected():
             self.queue_sidebar()
-            feed = getattr(self.app, "feed", None)
-            if self.right_mode() == "feed" and not (feed and feed.requests):  # a rebuild would drop what is typed in a request
+            if self.right_mode() == "feed":
                 self.feed_panel.refresh()
         limit = self.settings["agent_stuck_minutes"] * 60
         for surface, state in list(self.agents.items()):
